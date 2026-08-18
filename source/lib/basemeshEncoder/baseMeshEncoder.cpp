@@ -425,10 +425,6 @@ BaseMeshEncoder::compressMotion(
   arithmeticEncoder.setBuffer(maxAcBufLen, nullptr);
   arithmeticEncoder.start();
   auto&                             reference = refFrameInput.base.points();
-  std::vector<int8_t>               available(pointCount, 0);
-  std::vector<int8_t>               vtags(pointCount);
-  std::vector<int32_t>              vadj;
-  std::vector<int32_t>              tadj;
   std::vector<vmesh::Vec3<int32_t>> motion(pointCount);
   vmesh::Vec3<double> maxValues((1 << param.qpPosition) - 1);
   vmesh::Vec3<double> minValues(0.0);
@@ -439,15 +435,13 @@ BaseMeshEncoder::compressMotion(
     motion[vindex] = vmesh::Vec3<int32_t>(current[vindex] - reference[vindex]);
   }
   const auto        motionCount    = static_cast<int32_t>(motion.size());
-  const auto        refPointCount  = static_cast<int32_t>(reference.size());
-  vmesh::VMCSubmesh refFrame       = refFrameInput;
+  const auto&       refFrame       = refFrameInput;
   int32_t           numFirstVertex = 0;
   int32_t           numDupVertex   = 0;
   int32_t           numDupDerived  = 0;
   int32_t           numDupSiged    = 0;
   std::vector<bool> mvSignalled(pointCount, 1);
   std::vector<bool> mvRealSignalled(pointCount, 1);
-  std::vector<int>  duplicateVertexList;
   //if (!reuseDuplicatedVertFlag_ || prevBaseRepVertexIndices.empty()) {
   //  findRepresentVerticesSimple(
   //    refFrame.baseRepVertexIndices, duplicateVertexList, refFrame.base);
@@ -460,12 +454,6 @@ BaseMeshEncoder::compressMotion(
   //                         prevBaseRepVertexIndices,
   //                         duplicateVertexList);
   //}
-  duplicateVertexList.clear();
-  for (int32_t vindex0 = 0; vindex0 < refFrame.base.pointCount(); ++vindex0) {
-    if (refFrame.baseRepVertexIndices[vindex0] != vindex0) {
-      duplicateVertexList.push_back(vindex0);
-    }
-  }
   bmsl.getSubmeshDataunitInter().setMchLog2MotionGroupSize(
     uint8_t(std::ceil(std::log2(param.motionGroupSize))));
   bmsl.getSubmeshDataunitInter().setMchMaxMvpCandMinus1(
@@ -733,9 +721,7 @@ BaseMeshEncoder::compressBaseMesh(
   const BaseMeshEncoderParameters&      params,
   std::vector<int32_t>&                 prevBaseRepVertexIndices,
   vmesh::TriangleMesh<MeshType>&        baseEnc,
-  std::vector<int32_t>&                 mappingWithDupVertex,
-  vmesh::TriangleMesh<MeshType>*        dumpFsubdiv0,
-  vmesh::TriangleMesh<MeshType>*        dumpFsubdiv1) {
+  std::vector<int32_t>&                 mappingWithDupVertex) {
   // if (!encodeFrameHeader(frameInfo, bitstream)) { return false; }
   const double scalePosition =
     ((1 << params.qpPosition) - 1.0) / ((1 << params.bitDepthPosition) - 1.0);
@@ -790,8 +776,6 @@ BaseMeshEncoder::compressBaseMesh(
         frame.frameIndex,
         params,
         frame.packedCCList.size(),
-        dumpFsubdiv0,
-        dumpFsubdiv1,
         false);
 
       if (params.useRawUV && params.iDeriveTextCoordFromPos == 3) {
@@ -802,8 +786,6 @@ BaseMeshEncoder::compressBaseMesh(
           frame.frameIndex,
           params,
           frame.packedCCList.size(),
-          dumpFsubdiv0,
-          dumpFsubdiv1,
           true);
       }
       //base.save("ortho.base.revision.obj" );
@@ -812,9 +794,7 @@ BaseMeshEncoder::compressBaseMesh(
                           frame.mapping,
                           frame.frameIndex,
                           submeshIndex,
-                          params,
-                          dumpFsubdiv0,
-                          dumpFsubdiv1);
+                          params);
     }
     if (params.keepIntermediateFiles) {
       base.save(prefix + "_post_mapping_base.ply");
@@ -1281,8 +1261,6 @@ BaseMeshEncoder::computeDracoMappingForOrthoAtlasUpdatedBaseMesh(
   int32_t                          frameIndex,
   const BaseMeshEncoderParameters& params,
   int32_t                          packedCCListsize,
-  vmesh::TriangleMesh<MeshType>*   dumpFsubdiv0,
-  vmesh::TriangleMesh<MeshType>*   dumpFsubdiv1,
   bool                             enableMappingWithDupVertex) const {
   // Save intermediate files
   if (params.keepIntermediateFiles) {
@@ -1675,9 +1653,6 @@ BaseMeshEncoder::computeDracoMappingForOrthoAtlasUpdatedBaseMesh(
     }
   }
 
-  dumpFsubdiv0->convert(fsubdiv0);
-  dumpFsubdiv1->convert(fsubdiv1);
-
   return true;  //AJT::changed from false to true
 }
 //----------------------------------------------------------------------------
@@ -1688,9 +1663,7 @@ BaseMeshEncoder::computeDracoMapping(
   std::vector<int32_t>&            mapping,
   const int32_t                    frameIndex,
   int32_t                          submeshIndex,
-  const BaseMeshEncoderParameters& params,
-  vmesh::TriangleMesh<MeshType>*   dumpFsubdiv0,
-  vmesh::TriangleMesh<MeshType>*   dumpFsubdiv1) const {
+  const BaseMeshEncoderParameters& params) const {
   // Save intermediate files
   if (params.keepIntermediateFiles) {
     base.save(keepFilesPathPrefix_ + "fr_" + std::to_string(frameIndex)
@@ -2023,9 +1996,6 @@ BaseMeshEncoder::computeDracoMapping(
       }
     }
   }
-
-  dumpFsubdiv0->convert(fsubdiv0);
-  dumpFsubdiv1->convert(fsubdiv1);
 
   return true;
 }

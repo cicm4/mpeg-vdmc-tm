@@ -139,9 +139,7 @@ public:
                         const BaseMeshEncoderParameters&    params,
                         std::vector<int32_t>&   prevBaseRepVertexIndices,
                         vmesh::TriangleMesh<MeshType>& baseEnc,
-                        std::vector<int32_t>&   mappingWithDupVertex,
-                        vmesh::TriangleMesh<MeshType>* dumpFsubdiv0,
-                        vmesh::TriangleMesh<MeshType>* dumpFsubdiv1
+                        std::vector<int32_t>&   mappingWithDupVertex
                         );
 
 
@@ -227,8 +225,6 @@ private:
     int32_t                     frameIndex,
     const BaseMeshEncoderParameters& params,
     int32_t                     packedCCListsize,
-    vmesh::TriangleMesh<MeshType>*     dumpFsubdiv0,
-    vmesh::TriangleMesh<MeshType>*     dumpFsubdiv1,
     bool                        enableMappingWithDupVertex) const;
 
   bool
@@ -236,9 +232,7 @@ private:
                       std::vector<int32_t>&       mapping,
                       int32_t                     frameIndex,
                       int32_t                     submeshIndex,
-                      const BaseMeshEncoderParameters& params,
-                      vmesh::TriangleMesh<MeshType>*     dumpFsubdiv0 = nullptr,
-                      vmesh::TriangleMesh<MeshType>* dumpFsubdiv1 = nullptr) const;
+                      const BaseMeshEncoderParameters& params) const;
 
   std::string          keepFilesPathPrefix_    = {};
   bool                 reuseDuplicatedVertFlag_ = true;

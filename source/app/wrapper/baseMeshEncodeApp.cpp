@@ -147,17 +147,9 @@ main(int argc, char* argv[]) {
 
     std::vector<std::vector<int32_t>> mappingWithDupVertexList;
     mappingWithDupVertexList.resize(gofInfo.frameCount_);
-    std::vector<vmesh::TriangleMesh<MeshType>> dumpFsubdivs0(
-      gofInfo.frameCount_);
-    std::vector<vmesh::TriangleMesh<MeshType>> dumpFsubdivs1(
-      gofInfo.frameCount_);
-
     auto submeshIndex = 0;
     for (int32_t frameIndex = 0; frameIndex < gofInfo.frameCount_;
          ++frameIndex) {
-      auto& dumpFsubdiv0 = dumpFsubdivs0[frameIndex];
-      auto& dumpFsubdiv1 = dumpFsubdivs1[frameIndex];
-
       submeshes[submeshIndex][frameIndex].frameIndex =
         gofInfo.frameInfo(frameIndex).frameIndex;
       submeshes[submeshIndex][frameIndex].submeshType =
@@ -173,9 +165,7 @@ main(int argc, char* argv[]) {
                                        baseMeshEncoderParams,
                                        prevBaseRepVertexIndices,
                                        baseEncList[frameIndex],
-                                       mappingWithDupVertexList[frameIndex],
-                                       &dumpFsubdiv0,
-                                       &dumpFsubdiv1);
+                                       mappingWithDupVertexList[frameIndex]);
     }
   }
 

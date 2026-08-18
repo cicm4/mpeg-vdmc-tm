@@ -1080,8 +1080,6 @@ private:
     zipperingMeshes_;  //[submesh][#frame]
   std::vector<std::vector<std::vector<int32_t>>> mspsRefDiffList_;
 
-  std::vector<VMCSubmesh> referenceFrameList_;
-
   std::vector<vmesh::ColourSpace> sourceAttributeColourSpaces_;
   std::vector<vmesh::ColourSpace> videoAttributeColourSpaces_;
   std::vector<uint8_t>            sourceAttributeBitdetphs_;

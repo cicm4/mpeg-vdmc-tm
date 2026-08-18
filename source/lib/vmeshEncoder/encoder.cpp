@@ -3411,8 +3411,6 @@ VMCEncoder::compressMesh(
   baseEncList.resize(frameCount);
   mappingWithDupVertexList.resize(frameCount);
 
-  std::vector<TriangleMesh<MeshType>> dumpFsubdivs0(frameCount),
-    dumpFsubdivs1(frameCount);
   for (int32_t processIndex = 0; processIndex < frameCount; ++processIndex) {
     int32_t frameIndex       = 0;
     uint8_t temporalyIdPlus1 = 1;
@@ -3442,9 +3440,7 @@ VMCEncoder::compressMesh(
                                       params.baseMeshEncoderParameters_,
                                       prevBaseRepVertexIndices,
                                       baseEncList[frameIndex],
-                                      mappingWithDupVertexList[frameIndex],
-                                      &dumpFsubdivs0[processIndex],
-                                      &dumpFsubdivs1[processIndex]);
+                                      mappingWithDupVertexList[frameIndex]);
 
 #if CONFORMANCE_LOG_ENC
     //storing the decoded basemesh for conformance
@@ -3648,16 +3644,6 @@ VMCEncoder::compressMesh(
         createDisplacements(frame, submeshIndex, frameIndex, rec, params);
       }
       //  frame.base = (!params.baseIsSrc && params.deformForRecBase) ? tempMesh : frame.base;
-      //update reference list
-      referenceFrameList_.insert(referenceFrameList_.begin(), frame);
-      std::sort(referenceFrameList_.begin(),
-                referenceFrameList_.end(),
-                [](const VMCSubmesh a, const VMCSubmesh b) {
-                  return a.frameIndex > b.frameIndex;
-                });  //closest first [...3,2,1,0]
-      while (referenceFrameList_.size() > params.maxNumRefBmeshFrame) {
-        referenceFrameList_.pop_back();
-      }
     }
   }
   return true;
