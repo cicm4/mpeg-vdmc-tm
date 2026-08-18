@@ -46,6 +46,12 @@ struct VideoEncoderParameters {
   int32_t     qp_               = 30;
   int32_t     inputBitDepth_    = 8;
   int32_t     internalBitDepth_ = 8;
+  bool        allIntra_         = false;
+  bool        enableWavefront_  = true;
+  int32_t     frameThreadCount_ = 0;
+  int32_t     poolThreadCount_  = 0;
+  int32_t     sliceCount_       = 1;
+  std::string encoderPreset_    = "fast";
   //int32_t     outputBitDepth_              = 8;
   bool                     usePccMotionEstimation_      = false;
   std::string              blockToPatchFile_            = {};

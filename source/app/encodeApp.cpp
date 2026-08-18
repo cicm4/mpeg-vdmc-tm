@@ -39,7 +39,174 @@
 #include "version.hpp"
 #include "sequenceInfo.hpp"
 #include "v3cWriter.hpp"
+#include "v3cReader.hpp"
 #include "bitstreamStat.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#  include <spawn.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+extern char** environ;
+#endif
+
+namespace {
+
+std::vector<std::string> commandLineArguments;
+
+std::string
+parallelPartPath(const std::string& outputPath, int gofIndex) {
+  return outputPath + ".gof-" + std::to_string(gofIndex) + ".part.vmesh";
+}
+
+bool
+mergeParallelOutputs(const Parameters&                 params,
+                     const std::vector<std::string>& partPaths) {
+  vmesh::SampleStreamV3CUnit merged;
+  vmesh::Checksum mergedChecksum(params.encParams.videoAttributeCount);
+
+  for (const auto& partPath : partPaths) {
+    vmesh::Bitstream input;
+    if (!input.load(partPath)) {
+      std::cerr << "Error: cannot load parallel GOF output " << partPath
+                << "\n";
+      return false;
+    }
+    vmesh::SampleStreamV3CUnit part;
+    vmesh::V3CReader reader;
+    reader.read(input, part);
+    auto& destination = merged.getV3CUnit();
+    auto& source      = part.getV3CUnit();
+    destination.insert(destination.end(),
+                       std::make_move_iterator(source.begin()),
+                       std::make_move_iterator(source.end()));
+
+    if (params.checksum) {
+      vmesh::Checksum partChecksum;
+      const auto checksumPath =
+        vmesh::removeExtension(partPath) + ".checksum";
+      if (!partChecksum.read(checksumPath)) {
+        std::cerr << "Error: cannot load parallel GOF checksum "
+                  << checksumPath << "\n";
+        return false;
+      }
+      for (const auto& value : partChecksum.checksumMesh())
+        mergedChecksum.checksumMesh().push_back(value);
+      if (mergedChecksum.checksumAtts().size()
+          < partChecksum.checksumAtts().size())
+        mergedChecksum.checksumAtts().resize(
+          partChecksum.checksumAtts().size());
+      for (size_t attribute = 0;
+           attribute < partChecksum.checksumAtts().size();
+           ++attribute) {
+        for (const auto& value : partChecksum.checksumAtt(attribute))
+          mergedChecksum.checksumAtt(attribute).push_back(value);
+      }
+    }
+  }
+
+  vmesh::V3CWriter writer;
+  vmesh::Bitstream output;
+  writer.write(
+    merged, output, params.encParams.forceSsvhUnitSizePrecision);
+  if (!output.save(params.compressedStreamPath)) {
+    std::cerr << "Error: cannot save merged parallel bitstream\n";
+    return false;
+  }
+  if (params.checksum
+      && !mergedChecksum.write(
+        vmesh::removeExtension(params.compressedStreamPath) + ".checksum")) {
+    std::cerr << "Error: cannot save merged parallel checksum\n";
+    return false;
+  }
+
+  for (const auto& partPath : partPaths) {
+    std::remove(partPath.c_str());
+    if (params.checksum)
+      std::remove(
+        (vmesh::removeExtension(partPath) + ".checksum").c_str());
+  }
+  return true;
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+bool
+compressParallelGofs(const Parameters&          params,
+                     vmesh::SequenceInfo&       sequenceInfo) {
+  struct Child {
+    pid_t pid;
+    int   gofIndex;
+  };
+
+  std::vector<std::string> partPaths(sequenceInfo.gofCount());
+  std::vector<Child>       active;
+  bool                     success = true;
+  auto                     gof     = sequenceInfo.begin();
+
+  while (gof != sequenceInfo.end() || !active.empty()) {
+    while (gof != sequenceInfo.end()
+           && active.size() < static_cast<size_t>(params.gofParallelism)) {
+      const int gofIndex = gof->index_;
+      auto&     partPath = partPaths[gofIndex - params.gofIndexOffset];
+      partPath = parallelPartPath(params.compressedStreamPath, gofIndex);
+
+      std::vector<std::string> arguments = commandLineArguments;
+      arguments.push_back("--gofParallelism=1");
+      arguments.push_back("--gofIndexOffset=" + std::to_string(gofIndex));
+      arguments.push_back("--startFrameIndex="
+                          + std::to_string(gof->startFrameIndex_));
+      arguments.push_back("--frameCount=" + std::to_string(gof->frameCount_));
+      arguments.push_back("--gofMaxSize=" + std::to_string(gof->frameCount_));
+      arguments.push_back("--textureTransferThreadCount="
+                          + std::to_string(params.gofWorkerTextureThreads));
+      arguments.push_back("--compressed=" + partPath);
+
+      std::vector<char*> argv;
+      argv.reserve(arguments.size() + 1);
+      for (auto& argument : arguments)
+        argv.push_back(const_cast<char*>(argument.c_str()));
+      argv.push_back(nullptr);
+
+      pid_t pid = -1;
+      const int result = posix_spawnp(
+        &pid, argv[0], nullptr, nullptr, argv.data(), environ);
+      if (result != 0) {
+        std::cerr << "Error: cannot launch GOF " << gofIndex << " worker\n";
+        return false;
+      }
+      std::cout << "Started GOF " << gofIndex << " worker pid " << pid
+                << "\n";
+      active.push_back({pid, gofIndex});
+      ++gof;
+    }
+
+    int   status      = 0;
+    pid_t finishedPid = waitpid(-1, &status, 0);
+    auto  child = std::find_if(active.begin(), active.end(), [&](const auto& c) {
+      return c.pid == finishedPid;
+    });
+    if (child == active.end()) {
+      std::cerr << "Error: received an unknown GOF worker status\n";
+      return false;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      std::cerr << "Error: GOF " << child->gofIndex << " worker failed\n";
+      success = false;
+    } else {
+      std::cout << "Finished GOF " << child->gofIndex << "\n";
+    }
+    active.erase(child);
+  }
+
+  return success && mergeParallelOutputs(params, partPaths);
+}
+#endif
+
+}  // namespace
 
 bool
 compress(const Parameters& params) {
@@ -147,6 +314,22 @@ compress(const Parameters& params) {
     sequenceInfo.generate(frameTobeEncoded,
                           params.startFrame,
                           params.encParams.groupOfFramesMaxSize);
+  }
+
+  for (auto& gofInfo : sequenceInfo) gofInfo.index_ += params.gofIndexOffset;
+
+  if (params.gofParallelism > 1 && sequenceInfo.gofCount() > 1) {
+#if defined(__unix__) || defined(__APPLE__)
+    if (computeMetrics) {
+      std::cerr << "Error: GOF parallelism does not support aggregate metrics; "
+                   "run metrics after decoding\n";
+      return false;
+    }
+    return compressParallelGofs(params, sequenceInfo);
+#else
+    std::cerr << "Error: GOF process parallelism is only available on POSIX\n";
+    return false;
+#endif
   }
 
   if (params.encParams.keepIntermediateFiles)
@@ -580,6 +763,7 @@ main(int argc, char* argv[]) {
   std::cout.precision(std::numeric_limits<float>::max_digits10);
 
   Parameters params;
+  commandLineArguments.assign(argv, argv + argc);
   if (!parseParameters(argc, argv, params)) { return 1; }
 
   if (params.verbose) { vmesh::vout.rdbuf(std::cout.rdbuf()); }

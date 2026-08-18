@@ -44,6 +44,9 @@
 
 #include "transferColor.hpp"
 #include "videoEncoder.hpp"
+#if defined(USE_X265_VIDEO_CODEC)
+#  include "x265VideoEncoder.hpp"
+#endif
 
 using namespace vmesh;
 
@@ -363,6 +366,7 @@ VMCEncoder::compressVideoAttribute(std::vector<std::vector<vmesh::VMCSubmesh>>&
     }
   }
   if (params.attributeParameters[attrIndex].useOccMapRDO
+      && !params.attributeParameters[attrIndex].textureVideoUseX265
       && !params.scalableEnableFlag) {
     if (!create3DMotionEstimationFiles(
           oneOccupancySequence,
@@ -439,7 +443,25 @@ VMCEncoder::compressAttributeVideo(
   videoEncoderParams.internalBitDepth_ = videoAttributeBitdetph_;
   //    videoEncoderParams.outputBitDepth_   = videoEncoderParams.inputBitDepth_;
   videoEncoderParams.qp_ = params.attributeParameters[attrIdx].textureVideoQP;
-  if (params.attributeParameters[attrIdx].useOccMapRDO) {
+  videoEncoderParams.allIntra_ =
+    params.attributeParameters[attrIdx].textureVideoAllIntra;
+  videoEncoderParams.enableWavefront_ =
+    params.attributeParameters[attrIdx].textureVideoWavefront;
+  videoEncoderParams.frameThreadCount_ =
+    params.attributeParameters[attrIdx].textureVideoFrameThreads;
+  videoEncoderParams.poolThreadCount_ =
+    params.attributeParameters[attrIdx].textureVideoPoolThreads;
+  videoEncoderParams.sliceCount_ =
+    params.attributeParameters[attrIdx].textureVideoSliceCount;
+  videoEncoderParams.encoderPreset_ =
+    params.attributeParameters[attrIdx].textureVideoX265Preset;
+  videoEncoderParams.TileUniformSpacing_ = true;
+  videoEncoderParams.NumTileColumnsMinus1_ = std::max(
+    0, params.attributeParameters[attrIdx].textureVideoTileColumns - 1);
+  videoEncoderParams.NumTileRowsMinus1_ = std::max(
+    0, params.attributeParameters[attrIdx].textureVideoTileRows - 1);
+  if (params.attributeParameters[attrIdx].useOccMapRDO
+      && !params.attributeParameters[attrIdx].textureVideoUseX265) {
     videoEncoderParams.usePccRDO_ = true;
     videoEncoderParams.occupancyMapFile_ =
       params.attributeParameters[attrIdx].occMapFilename;
@@ -482,8 +504,16 @@ VMCEncoder::compressAttributeVideo(
   fflush(stdout);
   FrameSequence<uint16_t> rec;
   std::vector<uint8_t>&   videoBitstream = videoStream.vector();
-  auto                    encoder        = VideoEncoder<uint16_t>::create(
-    params.attributeParameters[attrIdx].textureVideoEncoderId);
+  std::shared_ptr<VideoEncoder<uint16_t>> encoder;
+#if defined(USE_X265_VIDEO_CODEC)
+  if (params.attributeParameters[attrIdx].textureVideoUseX265) {
+    encoder = std::make_shared<x265VideoEncoder<uint16_t>>();
+  } else
+#endif
+  {
+    encoder = VideoEncoder<uint16_t>::create(
+      params.attributeParameters[attrIdx].textureVideoEncoderId);
+  }
   encoder->encode(videoSrcSequence, videoEncoderParams, videoBitstream, rec);
 #if CONFORMANCE_LOG_ENC
   size_t frameIndex = 0;

@@ -21,6 +21,17 @@ if( USE_HM_VIDEO_CODEC )
   set( LIBS ${LIBS} TLibCommon TLibEncoder )
 endif()
 
+# x265 Main10
+if(USE_X265_VIDEO_CODEC)
+  include_directories(${X265_DIR}/source)
+  include_directories(${CMAKE_BINARY_DIR}/x265)
+  find_library(NUMA_LIBRARY numa)
+  set(LIBS ${LIBS} x265-static)
+  if(NUMA_LIBRARY)
+    set(LIBS ${LIBS} ${NUMA_LIBRARY})
+  endif()
+endif()
+
 # VTM
 if( USE_VTM_VIDEO_CODEC )
   file(GLOB SRCVTM

@@ -38,6 +38,7 @@ dependencies/hm
 dependencies/vtm
 dependencies/vvenc
 dependencies/vvdec
+dependencies/x265
 
 # External tools
 /externaltools/

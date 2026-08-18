@@ -72,6 +72,10 @@ hmVideoEncoder<T>::encode(FrameSequence<T>&       videoSrc,
   cmd << " --SourceHeight=" << height;
   // cmd << " --ConformanceWindowMode=1 ";
   cmd << " --FramesToBeEncoded=" << frameCount;
+  if (params.allIntra_) {
+    cmd << " --IntraPeriod=1";
+    cmd << " --DecodingRefreshType=0";
+  }
   // cmd << " --InputFile=" << params.srcYuvFileName_;
   // cmd << " --BitstreamFile=" << params.binFileName_;
   // cmd << " --ReconFile=" << params.recYuvFileName_;
@@ -128,6 +132,13 @@ hmVideoEncoder<T>::encode(FrameSequence<T>&       videoSrc,
         << params.SEITempMotionConstrainedTileSets_;
     cmd << " --SEITMCTSTileConstraint=" << params.SEITMCTSTileConstraint_;
     cmd << " --SEITMCTSExtractionInfo=1";
+  }
+  if (!params.EnableTMCTSFlag
+      && (params.NumTileColumnsMinus1_ > 0
+          || params.NumTileRowsMinus1_ > 0)) {
+    cmd << " --TileUniformSpacing=1";
+    cmd << " --NumTileColumnsMinus1=" << params.NumTileColumnsMinus1_;
+    cmd << " --NumTileRowsMinus1=" << params.NumTileRowsMinus1_;
   }
   cmd << " --InputBitDepth=" << params.inputBitDepth_;
   cmd << " --OutputBitDepth=" << params.inputBitDepth_;

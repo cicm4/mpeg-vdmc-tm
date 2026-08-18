@@ -212,6 +212,15 @@ struct VMCEncoderAttributeParameters {
   int32_t           textureVideoUpsampleFilter   = 0;
   bool              textureVideoFullRange        = false;
   VideoEncoderId    textureVideoEncoderId        = VideoEncoderId::HM;
+  bool              textureVideoUseX265          = false;
+  bool              textureVideoAllIntra         = false;
+  bool              textureVideoWavefront        = true;
+  int32_t           textureVideoFrameThreads     = 0;
+  int32_t           textureVideoPoolThreads      = 0;
+  int32_t           textureVideoTileColumns      = 1;
+  int32_t           textureVideoTileRows         = 1;
+  int32_t           textureVideoSliceCount       = 1;
+  std::string       textureVideoX265Preset       = "fast";
   VideoCodecGroupIdc textureCodecId               = (VideoCodecGroupIdc)7;
   bool              textureBGR444                = false;
   bool              texturePlacementPerPatch     = true;

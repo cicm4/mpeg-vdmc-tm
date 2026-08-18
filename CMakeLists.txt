@@ -7,6 +7,7 @@ set(VDMC_VERSION_MINOR 0 )
 
 # Video encoder and decoder:
 OPTION( USE_HM_VIDEO_CODEC        "Use HM video encoder and decoder"                      TRUE  ) 
+OPTION( USE_X265_VIDEO_CODEC      "Use x265 video encoder (GPL; opt-in)"                  FALSE )
 OPTION( USE_VTM_VIDEO_CODEC       "Use VTM video encoder and decoder"                     FALSE  ) 
 OPTION( USE_VV_VIDEO_CODEC        "Use VVENC and VVDEC video encoder and decoder"         FALSE  ) 
 OPTION( USE_SHMAPP_VIDEO_CODEC    "Use SHM video encoder and decoder" 		 			  FALSE  )
@@ -103,6 +104,7 @@ include( dependencies/cmake/geometry/tinyply.cmake )
 # Wrapper libraries
 include( dependencies/cmake/video/hdrtools.cmake )
 include( dependencies/cmake/video/hm.cmake )
+include( dependencies/cmake/video/x265.cmake )
 include( dependencies/cmake/video/vtm.cmake )
 include( dependencies/cmake/video/vvlib.cmake )
 include( dependencies/cmake/geometry/draco.cmake )
@@ -114,5 +116,3 @@ add_all_subdirectory(source/lib)
 
 # Applications
 add_subdirectory(source/app)
-
-

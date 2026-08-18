@@ -54,6 +54,9 @@ struct Parameters {
   double                      framerate                    = 30.;
   bool                        verbose                      = false;
   bool                        checksum                     = true;
+  int32_t                     gofParallelism               = 1;
+  int32_t                     gofIndexOffset               = 0;
+  int32_t                     gofWorkerTextureThreads      = 2;
   vmesh::VMCEncoderParameters encParams;
   vmesh::VMCMetricsParameters metParams;
 };
@@ -143,6 +146,27 @@ checkParameters(df::program_options_lite::ErrorReporter& err,
   if (params.encParams.maxNumMotionVectorPredictor > 3) {
     err.error() << "maxNumMotionVectorPredictor should be less than 4\n";
     returnValue = false;
+  }
+
+  if (params.gofParallelism < 1 || params.gofIndexOffset < 0
+      || params.gofWorkerTextureThreads < 1) {
+    err.error() << "GOF parallelism and worker counts must be positive\n";
+    returnValue = false;
+  }
+
+  for (const auto& attribute : params.encParams.attributeParameters) {
+    if (attribute.textureVideoTileColumns < 1
+        || attribute.textureVideoTileRows < 1
+        || attribute.textureVideoSliceCount < 1) {
+      err.error() << "texture tile and slice counts must be positive\n";
+      returnValue = false;
+    }
+#if !defined(USE_X265_VIDEO_CODEC)
+    if (attribute.textureVideoUseX265) {
+      err.error() << "textureVideoUseX265 requires USE_X265_VIDEO_CODEC\n";
+      returnValue = false;
+    }
+#endif
   }
 
   if (params.encParams.motionGroupSize != 1
@@ -410,6 +434,18 @@ parseParameters(int argc, char* argv[], Parameters& params) try {
       encParams.analyzeGof,
       encParams.analyzeGof,
       "Analyze group of frames")
+    ("gofParallelism",
+      params.gofParallelism,
+      params.gofParallelism,
+      "Independent GOF encoder processes (1=serial)")
+    ("gofIndexOffset",
+      params.gofIndexOffset,
+      params.gofIndexOffset,
+      "Internal VPS/GOF index offset for parallel workers")
+    ("gofWorkerTextureThreads",
+      params.gofWorkerTextureThreads,
+      params.gofWorkerTextureThreads,
+      "Texture-transfer workers per parallel GOF process")
 
   (po::Section("Geometry decimate"))
     ("target",
@@ -1125,6 +1161,42 @@ parseParameters(int argc, char* argv[], Parameters& params) try {
       encParams.attributeParameters[0].textureVideoEncoderId,
       encParams.attributeParameters[0].textureVideoEncoderId,
       "Texture video codec id")
+    ("textureVideoUseX265",
+      encParams.attributeParameters[0].textureVideoUseX265,
+      encParams.attributeParameters[0].textureVideoUseX265,
+      "Use the x265 Main10 encoder for HEVC texture video")
+    ("textureVideoAllIntra",
+      encParams.attributeParameters[0].textureVideoAllIntra,
+      encParams.attributeParameters[0].textureVideoAllIntra,
+      "Encode every texture picture as an intra picture")
+    ("textureVideoWavefront",
+      encParams.attributeParameters[0].textureVideoWavefront,
+      encParams.attributeParameters[0].textureVideoWavefront,
+      "Enable x265 wavefront row parallelism")
+    ("textureVideoFrameThreads",
+      encParams.attributeParameters[0].textureVideoFrameThreads,
+      encParams.attributeParameters[0].textureVideoFrameThreads,
+      "x265 frame threads (0=automatic)")
+    ("textureVideoPoolThreads",
+      encParams.attributeParameters[0].textureVideoPoolThreads,
+      encParams.attributeParameters[0].textureVideoPoolThreads,
+      "x265 worker-pool threads (0=automatic)")
+    ("textureVideoTileColumns",
+      encParams.attributeParameters[0].textureVideoTileColumns,
+      encParams.attributeParameters[0].textureVideoTileColumns,
+      "Uniform HEVC tile columns for HM (x265 does not implement tiles)")
+    ("textureVideoTileRows",
+      encParams.attributeParameters[0].textureVideoTileRows,
+      encParams.attributeParameters[0].textureVideoTileRows,
+      "Uniform HEVC tile rows for HM (x265 does not implement tiles)")
+    ("textureVideoSliceCount",
+      encParams.attributeParameters[0].textureVideoSliceCount,
+      encParams.attributeParameters[0].textureVideoSliceCount,
+      "Independent x265 slices per picture")
+    ("textureVideoX265Preset",
+      encParams.attributeParameters[0].textureVideoX265Preset,
+      encParams.attributeParameters[0].textureVideoX265Preset,
+      "x265 speed/efficiency preset")
     ("textureVideoEncoderConfig",
       encParams.attributeParameters[0].textureVideoEncoderConfig,
       encParams.attributeParameters[0].textureVideoEncoderConfig,
