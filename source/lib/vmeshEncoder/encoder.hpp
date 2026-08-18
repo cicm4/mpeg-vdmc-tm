@@ -374,6 +374,7 @@ public:
 
   // Texture transfer
   int32_t       textureTransferSamplingSubdivisionIterationCount = 3;
+  int32_t       textureTransferThreadCount                        = 0;
   int32_t       textureTransferPaddingBoundaryIterationCount     = 2;
   int32_t       textureTransferPaddingDilateIterationCount       = 2;
   PaddingMethod textureTransferPaddingMethod =

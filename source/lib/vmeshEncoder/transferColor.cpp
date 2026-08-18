@@ -44,7 +44,9 @@
 #include "mmImage.h"
 
 #include <nanoflann/nanoflann.hpp>
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <unordered_map>
 
 namespace vmesh {
@@ -1993,77 +1995,135 @@ TransferColor::transferColorByMeshes(
   occupancy.resize(oWidth, oHeight);
   occupancy.fill(uint8_t(0));
 
-  for (int32_t t = 0; t < sTriangleCount; ++t) {
-    const auto&        triUV  = reconstructedMesh.texCoordTriangle(t);
-    const Vec2<double> uv[3]  = {reconstructedMesh.texCoord(triUV[0]),
-                                 reconstructedMesh.texCoord(triUV[1]),
-                                 reconstructedMesh.texCoord(triUV[2])};
-    const auto&        triPos = reconstructedMesh.triangle(t);
-    const Vec3<double> pos[3] = {reconstructedMesh.point(triPos[0]),
-                                 reconstructedMesh.point(triPos[1]),
-                                 reconstructedMesh.point(triPos[2])};
-    const auto         area   = (uv[1] - uv[0]) ^ (uv[2] - uv[0]);
-    if (area <= 0.0) { continue; }
-    assert(area > 0.0);
-    const auto iarea = area > 0.0 ? 1.0 / area : 1.0;
-    auto       i0    = oHeightMinus1;
-    auto       i1    = 0;
-    auto       j0    = oWidthMinus1;
-    auto       j1    = 0;
-    for (const auto& k : uv) {
-      auto i = int32_t(std::ceil(k[1] * oHeightMinus1));
-      auto j = int32_t(std::ceil(k[0] * oWidthMinus1));
-      i0     = std::min(i0, i);
-      j0     = std::min(j0, j);
-      i      = int32_t(std::floor(k[1] * oHeightMinus1));
-      j      = int32_t(std::floor(k[0] * oWidthMinus1));
-      i1     = std::max(i1, i);
-      j1     = std::max(j1, j);
-    }
-    i0 = std::max(i0, 0);
-    i1 = std::min(i1, oHeightMinus1);
-    j0 = std::max(j0, 0);
-    j1 = std::min(j1, oWidthMinus1);
-    for (int32_t i = i0; i <= i1; ++i) {
-      const auto y  = double(i) / oHeightMinus1;
-      const auto ii = oHeightMinus1 - i;
-      for (int32_t j = j0; j <= j1; ++j) {
-        //if (!occupancy(ii, j)) {
-        const auto         x = double(j) / oWidthMinus1;
-        const Vec2<double> uvP(x, y);
-        auto               w0 = ((uv[2] - uv[1]) ^ (uvP - uv[1])) * iarea;
-        auto               w1 = ((uv[0] - uv[2]) ^ (uvP - uv[2])) * iarea;
-        auto               w2 = ((uv[1] - uv[0]) ^ (uvP - uv[0])) * iarea;
-        if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) {
-          Vec3<double> bgr;
-          if (transferThrough3D) {
-            const auto point0   = w0 * pos[0] + w1 * pos[1] + w2 * pos[2];
-            double     minDist2 = NAN;
-            bgr                 = computeNearestPointColour(point0,
-                                            targetTextures,
-                                            targetMesh,
-                                            *kdtree,
-                                            vertexToTriangleTarget,
-                                            minDist2);
-          } else {
-            const auto& tindex   = srcTri2tgtTri[t];
-            const auto& triUVtgt = targetMesh.texCoordTriangle(tindex);
-            const auto& uv0      = targetMesh.texCoord(triUVtgt[0]);
-            const auto& uv1      = targetMesh.texCoord(triUVtgt[1]);
-            const auto& uv2      = targetMesh.texCoord(triUVtgt[2]);
-            auto&       targetTexture =
-              targetTextures[targetMesh.materialIdx(tindex)];
-            const auto ruv = w0 * uv0 + w1 * uv1 + w2 * uv2;
-            bgr            = targetTexture.bilinear(ruv[1], ruv[0]);
-          }
+  struct RasterTriangle {
+    Vec2<double> uv[3];
+    Vec3<double> pos[3];
+    double       inverseArea = 1.0;
+    int32_t      i0          = 0;
+    int32_t      i1          = -1;
+    int32_t      j0          = 0;
+    int32_t      j1          = -1;
+  };
 
-          oB.set(ii, j, uint8_t(std::round(bgr[0])));
-          oG.set(ii, j, uint8_t(std::round(bgr[1])));
-          oR.set(ii, j, uint8_t(std::round(bgr[2])));
-          occupancy.set(ii, j, uint8_t(255));
-          if (transferThrough3D) { triangleMap.set(ii, j, t); }
+  std::vector<RasterTriangle> rasterTriangles(sTriangleCount);
+  for (int32_t t = 0; t < sTriangleCount; ++t) {
+    auto&       raster = rasterTriangles[t];
+    const auto& triUV  = reconstructedMesh.texCoordTriangle(t);
+    raster.uv[0]       = reconstructedMesh.texCoord(triUV[0]);
+    raster.uv[1]       = reconstructedMesh.texCoord(triUV[1]);
+    raster.uv[2]       = reconstructedMesh.texCoord(triUV[2]);
+    const auto& triPos = reconstructedMesh.triangle(t);
+    raster.pos[0]      = reconstructedMesh.point(triPos[0]);
+    raster.pos[1]      = reconstructedMesh.point(triPos[1]);
+    raster.pos[2]      = reconstructedMesh.point(triPos[2]);
+    const auto area =
+      (raster.uv[1] - raster.uv[0]) ^ (raster.uv[2] - raster.uv[0]);
+    if (area <= 0.0) { continue; }
+    raster.inverseArea = 1.0 / area;
+    raster.i0          = oHeightMinus1;
+    raster.i1          = 0;
+    raster.j0          = oWidthMinus1;
+    raster.j1          = 0;
+    for (const auto& uv : raster.uv) {
+      auto i    = int32_t(std::ceil(uv[1] * oHeightMinus1));
+      auto j    = int32_t(std::ceil(uv[0] * oWidthMinus1));
+      raster.i0 = std::min(raster.i0, i);
+      raster.j0 = std::min(raster.j0, j);
+      i         = int32_t(std::floor(uv[1] * oHeightMinus1));
+      j         = int32_t(std::floor(uv[0] * oWidthMinus1));
+      raster.i1 = std::max(raster.i1, i);
+      raster.j1 = std::max(raster.j1, j);
+    }
+    raster.i0 = std::max(raster.i0, 0);
+    raster.i1 = std::min(raster.i1, oHeightMinus1);
+    raster.j0 = std::max(raster.j0, 0);
+    raster.j1 = std::min(raster.j1, oWidthMinus1);
+  }
+
+  const auto rasterizeTriangleRow = [&](int32_t t, int32_t i) {
+    const auto& raster = rasterTriangles[t];
+    const auto& uv     = raster.uv;
+    const auto& pos    = raster.pos;
+    const auto  iarea  = raster.inverseArea;
+    const auto  y      = double(i) / oHeightMinus1;
+    const auto  ii     = oHeightMinus1 - i;
+    for (int32_t j = raster.j0; j <= raster.j1; ++j) {
+      const auto         x = double(j) / oWidthMinus1;
+      const Vec2<double> uvP(x, y);
+      auto               w0 = ((uv[2] - uv[1]) ^ (uvP - uv[1])) * iarea;
+      auto               w1 = ((uv[0] - uv[2]) ^ (uvP - uv[2])) * iarea;
+      auto               w2 = ((uv[1] - uv[0]) ^ (uvP - uv[0])) * iarea;
+      if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) {
+        Vec3<double> bgr;
+        if (transferThrough3D) {
+          const auto point0   = w0 * pos[0] + w1 * pos[1] + w2 * pos[2];
+          double     minDist2 = NAN;
+          bgr                 = computeNearestPointColour(point0,
+                                          targetTextures,
+                                          targetMesh,
+                                          *kdtree,
+                                          vertexToTriangleTarget,
+                                          minDist2);
+        } else {
+          const auto& tindex   = srcTri2tgtTri[t];
+          const auto& triUVtgt = targetMesh.texCoordTriangle(tindex);
+          const auto& uv0      = targetMesh.texCoord(triUVtgt[0]);
+          const auto& uv1      = targetMesh.texCoord(triUVtgt[1]);
+          const auto& uv2      = targetMesh.texCoord(triUVtgt[2]);
+          auto&       targetTexture =
+            targetTextures[targetMesh.materialIdx(tindex)];
+          const auto ruv = w0 * uv0 + w1 * uv1 + w2 * uv2;
+          bgr            = targetTexture.bilinear(ruv[1], ruv[0]);
         }
-        //}
+
+        oB.set(ii, j, uint8_t(std::round(bgr[0])));
+        oG.set(ii, j, uint8_t(std::round(bgr[1])));
+        oR.set(ii, j, uint8_t(std::round(bgr[2])));
+        occupancy.set(ii, j, uint8_t(255));
+        if (transferThrough3D) { triangleMap.set(ii, j, t); }
+      }
+    }
+  };
+
+  int32_t workerCount = params.textureTransferThreadCount == 0
+                          ? int32_t(std::thread::hardware_concurrency())
+                          : params.textureTransferThreadCount;
+  workerCount = std::max(1, std::min(workerCount, oHeight));
+
+  if (workerCount > 1) {
+    // Each output row has one writer. Keeping triangle indices in source order
+    // preserves the serial last-triangle-wins rule for overlapping UVs.
+    std::vector<std::vector<int32_t>> trianglesByRow(oHeight);
+    for (int32_t t = 0; t < sTriangleCount; ++t) {
+      const auto& raster = rasterTriangles[t];
+      for (int32_t i = raster.i0; i <= raster.i1; ++i) {
+        trianglesByRow[i].push_back(t);
+      }
+    }
+
+    std::atomic<int32_t> nextRow(0);
+    const auto worker = [&]() {
+      for (;;) {
+        const auto i = nextRow.fetch_add(1, std::memory_order_relaxed);
+        if (i >= oHeight) { break; }
+        for (const auto t : trianglesByRow[i]) {
+          rasterizeTriangleRow(t, i);
+        }
+      }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount - 1);
+    for (int32_t i = 1; i < workerCount; ++i) {
+      workers.emplace_back(worker);
+    }
+    worker();
+    for (auto& thread : workers) { thread.join(); }
+  } else {
+    for (int32_t t = 0; t < sTriangleCount; ++t) {
+      const auto& raster = rasterTriangles[t];
+      for (int32_t i = raster.i0; i <= raster.i1; ++i) {
+        rasterizeTriangleRow(t, i);
       }
     }
   }

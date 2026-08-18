@@ -1043,6 +1043,10 @@ parseParameters(int argc, char* argv[], Parameters& params) try {
       encParams.textureTransferSamplingSubdivisionIterationCount,
       encParams.textureTransferSamplingSubdivisionIterationCount,
       "Texture transfer sampling subdivision iteration count")
+    ("textureTransferThreadCount",
+      encParams.textureTransferThreadCount,
+      encParams.textureTransferThreadCount,
+      "Preferred-UV texture transfer worker count: 0=auto, 1=serial")
     ("textureTransferPaddingBoundaryIterationCount",
       encParams.textureTransferPaddingBoundaryIterationCount,
       encParams.textureTransferPaddingBoundaryIterationCount,

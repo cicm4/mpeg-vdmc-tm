@@ -3,6 +3,7 @@ string(REPLACE " " "_" MYNAME ${MYNAME})
 project(${MYNAME} C CXX)
 
 enable_language(C)
+find_package(Threads REQUIRED)
 
 file(GLOB SRC *.h *.cpp *.hpp)
 
@@ -35,7 +36,7 @@ include_directories(${CMAKE_SOURCE_DIR}/dependencies
 
 add_library(${MYNAME} ${SRC} ${CMAKE_SOURCE_DIR}/dependencies/schroedinger/schroarith.c)
 
-target_link_libraries(${MYNAME} vmeshCommon geometryEncoder videoEncoder colourConverter atlasEncoder atlasDecoder basemeshEncoder acDisplacementEncoder bitstreamsCommon)
+target_link_libraries(${MYNAME} vmeshCommon geometryEncoder videoEncoder colourConverter atlasEncoder atlasDecoder basemeshEncoder acDisplacementEncoder bitstreamsCommon Threads::Threads)
 
 set_target_properties(${MYNAME} PROPERTIES LINKER_LANGUAGE CXX)
 
