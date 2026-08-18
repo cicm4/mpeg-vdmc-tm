@@ -44,6 +44,7 @@
 #include "mmImage.h"
 
 #include <nanoflann/nanoflann.hpp>
+#include <memory>
 #include <unordered_map>
 
 namespace vmesh {
@@ -1813,35 +1814,49 @@ static bool
 computeTriangleMapping(vmesh::TriangleMesh<MeshType>&       targetMesh,
                        const vmesh::TriangleMesh<MeshType>& sourceMesh,
                        std::vector<int32_t>&                mapping) {
-  std::unordered_map<std::string, int32_t> cent2tindex;
-  for (int32_t t = 0; t < targetMesh.triangleCount(); t++) {
-    const auto&  tri  = targetMesh.triangle(t);
-    Vec3<double> cent = 0;
-    for (int32_t k = 0; k < 3; ++k) { cent += targetMesh.point(tri[k]); }
-    std::string cent_str = "";
-    for (int32_t k = 0; k < 3; ++k) {
-      cent_str += std::to_string(int32_t(cent[k]));  // assume quantized mesh
-      cent_str += " ";
+  struct TriangleCentroidKey {
+    int32_t x;
+    int32_t y;
+    int32_t z;
+
+    bool operator==(const TriangleCentroidKey& other) const {
+      return x == other.x && y == other.y && z == other.z;
     }
-    cent2tindex[cent_str] = t;
+  };
+  struct TriangleCentroidKeyHash {
+    size_t operator()(const TriangleCentroidKey& key) const {
+      size_t hash = std::hash<int32_t>{}(key.x);
+      hash ^= std::hash<int32_t>{}(key.y) + 0x9e3779b9 + (hash << 6)
+              + (hash >> 2);
+      hash ^= std::hash<int32_t>{}(key.z) + 0x9e3779b9 + (hash << 6)
+              + (hash >> 2);
+      return hash;
+    }
+  };
+  const auto centroidKey = [](const auto& mesh, int32_t triangleIndex) {
+    const auto&  tri  = mesh.triangle(triangleIndex);
+    Vec3<double> cent = 0;
+    for (int32_t k = 0; k < 3; ++k) { cent += mesh.point(tri[k]); }
+    return TriangleCentroidKey{int32_t(cent[0]),
+                               int32_t(cent[1]),
+                               int32_t(cent[2])};
+  };
+
+  std::unordered_map<TriangleCentroidKey, int32_t, TriangleCentroidKeyHash>
+    cent2tindex;
+  for (int32_t t = 0; t < targetMesh.triangleCount(); t++) {
+    cent2tindex[centroidKey(targetMesh, t)] = t;
   }
 
   mapping.resize(sourceMesh.triangleCount());
   for (int32_t t = 0; t < sourceMesh.triangleCount(); t++) {
-    const auto&  tri  = sourceMesh.triangle(t);
-    Vec3<double> cent = 0;
-    for (int32_t k = 0; k < 3; ++k) { cent += sourceMesh.point(tri[k]); }
-    std::string cent_str = "";
-    for (int32_t k = 0; k < 3; ++k) {
-      cent_str += std::to_string(int32_t(cent[k]));  // assume quantized mesh
-      cent_str += " ";
-    }
-
-    if (cent2tindex.find(cent_str) == cent2tindex.end()) {
+    const auto& tri = sourceMesh.triangle(t);
+    const auto  it  = cent2tindex.find(centroidKey(sourceMesh, t));
+    if (it == cent2tindex.end()) {
       mapping.clear();
       return false;
     }
-    int32_t tt = cent2tindex[cent_str];
+    int32_t tt = it->second;
     mapping[t] = tt;
 
     auto          ttri   = targetMesh.triangle(tt);
@@ -1956,12 +1971,15 @@ TransferColor::transferColorByMeshes(
   fflush(stdout);
 
   StaticAdjacencyInformation<int32_t> vertexToTriangleTarget;
-  if (srcTri2tgtTri.empty()) {
+  const bool                           transferThrough3D =
+    srcTri2tgtTri.empty();
+  std::unique_ptr<KdTree<MeshType>> kdtree;
+  if (transferThrough3D) {
     ComputeVertexToTriangle(
       targetMesh.triangles(), targetMesh.pointCount(), vertexToTriangleTarget);
+    kdtree = std::make_unique<KdTree<MeshType>>(3, targetMesh.points(), 10);
   }
 
-  KdTree<MeshType> kdtree(3, targetMesh.points(), 10);
   const auto       oWidth         = reconstructedTexture.width();
   const auto       oHeight        = reconstructedTexture.height();
   const auto       oWidthMinus1   = oWidth - 1;
@@ -1971,7 +1989,7 @@ TransferColor::transferColorByMeshes(
   auto&            oR             = reconstructedTexture.plane(2);
   const auto       sTriangleCount = reconstructedMesh.triangleCount();
   Plane<int32_t>   triangleMap;
-  triangleMap.resize(oWidth, oHeight);
+  if (transferThrough3D) { triangleMap.resize(oWidth, oHeight); }
   occupancy.resize(oWidth, oHeight);
   occupancy.fill(uint8_t(0));
 
@@ -2018,13 +2036,13 @@ TransferColor::transferColorByMeshes(
         auto               w2 = ((uv[1] - uv[0]) ^ (uvP - uv[0])) * iarea;
         if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) {
           Vec3<double> bgr;
-          if (srcTri2tgtTri.empty()) {
+          if (transferThrough3D) {
             const auto point0   = w0 * pos[0] + w1 * pos[1] + w2 * pos[2];
             double     minDist2 = NAN;
             bgr                 = computeNearestPointColour(point0,
                                             targetTextures,
                                             targetMesh,
-                                            kdtree,
+                                            *kdtree,
                                             vertexToTriangleTarget,
                                             minDist2);
           } else {
@@ -2043,7 +2061,7 @@ TransferColor::transferColorByMeshes(
           oG.set(ii, j, uint8_t(std::round(bgr[1])));
           oR.set(ii, j, uint8_t(std::round(bgr[2])));
           occupancy.set(ii, j, uint8_t(255));
-          triangleMap.set(ii, j, t);
+          if (transferThrough3D) { triangleMap.set(ii, j, t); }
         }
         //}
       }
@@ -2069,7 +2087,7 @@ TransferColor::transferColorByMeshes(
           }
           ++count;
 
-          if (!srcTri2tgtTri.empty()) {
+          if (!transferThrough3D) {
             bgr +=
               Vec3<double>(oB.get(i1, j1), oG.get(i1, j1), oR.get(i1, j1));
           } else {
@@ -2099,7 +2117,7 @@ TransferColor::transferColorByMeshes(
             bgr += computeNearestPointColour(point0,
                                              targetTextures,
                                              targetMesh,
-                                             kdtree,
+                                             *kdtree,
                                              vertexToTriangleTarget,
                                              minDist2);
             if (minDist2 < minTriangleDist2) {
@@ -2188,8 +2206,7 @@ TransferColor::transfer(const TriangleMesh<MeshType>&      sourceMesh,
                         Plane<uint8_t>&             occupancy,
                         bool                        enablePadding,
                         int32_t                     submeshIdx) {
-  auto targetMesh   = sourceMesh;
-  auto targetMeshPC = sourceMesh;
+  auto targetMesh = sourceMesh;
   bool textureTransfer3D =
     (!params.textureTransferBasedPointcloud) || params.textureTransferPreferUV;
   textureTransfer3D |= (params.numSubmesh != 1);
@@ -2256,7 +2273,7 @@ TransferColor::transfer(const TriangleMesh<MeshType>&      sourceMesh,
   //    && (!(params.textureTransferPreferUV && (!srcTri2tgtTri.empty())));
   if (usePointclouds) {
     //numSubmesh==1
-    transferColorByPointclouds(targetMeshPC,
+    transferColorByPointclouds(targetMesh,
                                sourceTexture,
                                reconstructedMesh,
                                reconstructedTexture,
