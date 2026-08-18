@@ -671,7 +671,7 @@ GeometryParametrization::Deform(
   double               smoothCoeff = params.geometrySmoothingCoeffcient;
   // Normalized triangle normals have a dot product in [-1, 1].
   const bool checkTriangleNormalInversion =
-    params.smoothDeformTriangleNormalFlipThreshold > -1.0;
+    params.smoothDeformTriangleNormalFlipThreshold >= -1.0;
   for (int32_t it = 0; it < params.geometryFittingIterationCount; ++it) {
     if (params.smoothDeformUpdateNormals) {
 #if PREPROCESSING_VERBOSE
