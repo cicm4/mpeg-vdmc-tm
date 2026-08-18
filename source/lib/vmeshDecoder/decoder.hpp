@@ -55,10 +55,11 @@ namespace vmesh {
 struct VMCDecoderParameters {
   bool               checksum                     = true;
   std::string        textureVideoHDRToolDecConfig = {};
-  int32_t            textureVideoUpsampleFilter   = 0;
-  bool               textureVideoFullRange        = false;
-  bool               dequantizeUV                 = true;
-  bool               keepIntermediateFiles        = false;
+  int32_t textureVideoUpsampleFilter          = 0;
+  int32_t textureVideoConversionThreadCount   = 0;
+  bool    textureVideoFullRange               = false;
+  bool    dequantizeUV                        = true;
+  bool    keepIntermediateFiles               = false;
   bool               keepBaseMesh                 = false;
   bool               keepVideoFiles               = false;
   bool               reconstructNormals           = true;

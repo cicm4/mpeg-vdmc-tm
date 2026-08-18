@@ -36,9 +36,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <chrono>
+#include <thread>
 
 #include "util/image.hpp"
 #include "util/mesh.hpp"
@@ -509,75 +511,120 @@ public:
   bool save(const std::string& meshPath,
             const std::string& texturePath,
             const std::string& materialLibPath,
-            const int32_t      frameStart) {
-    std::vector<vmesh::Material<double>> materials;
-    bool                                 saveTexture = true;
+            const int32_t      frameStart,
+            int32_t            threadCount = 1) {
     if (meshPath.empty()) { return true; }
-    if ((!materialLibPath.empty()) && extension(meshPath) == "obj") {
-      for (int f = 0; f < _meshes.frameCount(); ++f) {
-        const auto n      = frameStart + f;
-        auto       strTex = vmesh::expandNum(texturePath, n);
-        auto       strMat = vmesh::expandNum(materialLibPath, n);
-        _meshes[f].setMaterialLibrary(vmesh::basename(strMat));
-        if (_meshes[f].materialNames().size() > 0) {
+    const auto frameCount = _meshes.frameCount();
+    if (frameCount == 0) { return true; }
+    const bool writeMaterials =
+      !materialLibPath.empty() && extension(meshPath) == "obj";
+    bool saveTexture = true;
+    if (writeMaterials) {
+      for (int32_t f = 0; f < frameCount; ++f) {
+        if (!_meshes[f].materialNames().empty()) {
           saveTexture = false;
-          materials.resize(_meshes[f].materialNames().size());
-          int texIdx = 0;
-          for (int matIdx = 0; matIdx < _meshes[f].materialNames().size();
-               matIdx++) {
-            materials[matIdx].name = _meshes[f].materialNames()[matIdx];
-            if (_meshes[f].textureMapUrls()[matIdx] == "") {
+          break;
+        }
+      }
+    }
+
+    const auto saveFrame = [&](int32_t f) {
+      const auto n       = frameStart + f;
+      const auto strTex  = vmesh::expandNum(texturePath, n);
+      auto&      mesh    = _meshes[f];
+      if (writeMaterials) {
+        const auto strMat = vmesh::expandNum(materialLibPath, n);
+        mesh.setMaterialLibrary(vmesh::basename(strMat));
+        std::vector<vmesh::Material<double>> materials;
+        if (!mesh.materialNames().empty()) {
+          materials.resize(mesh.materialNames().size());
+          size_t texIdx = 0;
+          for (size_t matIdx = 0; matIdx < mesh.materialNames().size();
+               ++matIdx) {
+            materials[matIdx].name = mesh.materialNames()[matIdx];
+            if (mesh.textureMapUrls()[matIdx].empty()) {
               materials[matIdx].texture = "";
             } else {
-              std::string textureName =
+              const auto textureName =
                 removeExtension(vmesh::basename(strTex)) + "_"
-                + _meshes[f].textureMapUrls()[matIdx];
-              std::string texturePath = removeExtension(strTex) + "_"
-                                        + _meshes[f].textureMapUrls()[matIdx];
+                + mesh.textureMapUrls()[matIdx];
+              const auto frameTexturePath =
+                removeExtension(strTex) + "_" + mesh.textureMapUrls()[matIdx];
               materials[matIdx].texture = textureName;
-              if (_attributes.size() > 0) {
-                // save the corresponding texture if texture videos decoded
-                _attributes[texIdx++].frame(f).saveImage(texturePath);
+              if (!_attributes.empty()) {
+                _attributes[texIdx++].frame(f).saveImage(frameTexturePath);
               }
             }
             if (matIdx == 0) {
               std::cout << "Saving material file:" << strMat << std::endl;
-              if (!materials[matIdx].save(strMat)) return false;
+              if (!materials[matIdx].save(strMat)) { return false; }
             } else {
               std::cout << "Appending material " << materials[matIdx].name
                         << " to file:" << strMat << std::endl;
-              if (!materials[matIdx].append(strMat)) return false;
+              if (!materials[matIdx].append(strMat)) { return false; }
             }
           }
         } else {
           materials.resize(1);
           materials[0].texture = vmesh::basename(strTex);
-          if (!materials[0].save(strMat)) return false;
+          if (!materials[0].save(strMat)) { return false; }
         }
-      }
-    } else {
-      for (int f = 0; f < _meshes.frameCount(); ++f) {
-        const auto n      = frameStart + f;
-        auto       strTex = vmesh::expandNum(texturePath, n);
-        _meshes[f].setMaterialLibrary(vmesh::basename(strTex));
-      }
-    }
-    bool retVal = _meshes.save(meshPath, frameStart);
-    if (saveTexture) {
-      if (_attributes.size() == 1) {
-        retVal &= _attributes[0].save(texturePath, frameStart);
       } else {
+        mesh.setMaterialLibrary(vmesh::basename(strTex));
+      }
+
+      if (!mesh.save(vmesh::expandNum(meshPath, n))) { return false; }
+      if (!saveTexture) { return true; }
+      if (_attributes.size() == 1) {
+        if (!_attributes[0].frame(f).saveImage(strTex)) { return false; }
+      } else if (!_attributes.empty()) {
         auto pos       = texturePath.find_last_of(".");
         auto extension = texturePath.substr(pos, texturePath.length() - pos);
         for (size_t attIdx = 0; attIdx < _attributes.size(); attIdx++) {
           std::string attrPath = texturePath.substr(0, pos) + "_attr"
                                  + std::to_string(attIdx) + extension;
-          retVal &= _attributes[attIdx].save(attrPath, frameStart);
+          if (!_attributes[attIdx].frame(f).saveImage(
+                vmesh::expandNum(attrPath, n))) {
+            return false;
+          }
         }
       }
+      return true;
+    };
+
+    if (threadCount == 0) {
+      constexpr int32_t kAutomaticWorkerLimit = 8;
+      threadCount = std::min(
+        kAutomaticWorkerLimit,
+        std::max(1, int32_t(std::thread::hardware_concurrency())));
+    }
+    threadCount = std::max(1, std::min(threadCount, frameCount));
+    if (threadCount == 1) {
+      for (int32_t f = 0; f < frameCount; ++f) {
+        if (!saveFrame(f)) { return false; }
+      }
+      return true;
     }
 
-    return retVal;
+    // Frames write to distinct paths, so the serial file contents are
+    // preserved while independent frame exports run concurrently.
+    std::atomic<int32_t> nextFrame(0);
+    std::atomic<bool>    success(true);
+    const auto worker = [&]() {
+      for (;;) {
+        const auto f = nextFrame.fetch_add(1, std::memory_order_relaxed);
+        if (f >= frameCount) { break; }
+        if (!saveFrame(f)) { success.store(false, std::memory_order_relaxed); }
+      }
+    };
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount - 1);
+    for (int32_t i = 1; i < threadCount; ++i) {
+      workers.emplace_back(worker);
+    }
+    worker();
+    for (auto& thread : workers) { thread.join(); }
+    return success.load(std::memory_order_relaxed);
   }
 
   bool checkUVranges() {

@@ -34,12 +34,15 @@
  */
 
 #include "decoder.hpp"
+#include <atomic>
 #include <cstdio>
-#include <sstream>
 #include <iostream>
+#include <sstream>
+#include <thread>
 #include "vmc.hpp"
 #include "colourConverter.hpp"
 #include "util/checksum.hpp"
+
 using namespace vmesh;
 void
 VMCDecoder::conversionBasemeshes(
@@ -157,6 +160,7 @@ VMCDecoder::videoConversion(FrameSequence<uint16_t>&    dec,
 #if USE_HDRTOOLS
     auto convert = ColourConverter<uint16_t>::create(1);
     convert->initialize(params.textureVideoHDRToolDecConfig);
+    convert->convert(dec);
 #else
     auto convert = ColourConverter<uint16_t>::create(0);
     //"YUV420p_BGR444p_10_8_"
@@ -168,8 +172,39 @@ VMCDecoder::videoConversion(FrameSequence<uint16_t>&    dec,
                 + std::to_string(params.textureVideoFullRange);
     std::cout << "convert mode: " << mode << "\n";
     convert->initialize(mode);
+    int32_t workerCount = params.textureVideoConversionThreadCount;
+    if (workerCount == 0) {
+      constexpr int32_t kAutomaticWorkerLimit = 8;
+      workerCount = std::min(
+        kAutomaticWorkerLimit,
+        std::max(1, int32_t(std::thread::hardware_concurrency())));
+    }
+    workerCount =
+      std::max(1, std::min(workerCount, std::max(1, dec.frameCount())));
+    if (workerCount == 1) {
+      convert->convert(dec);
+    } else {
+      // Each worker owns a frame; conversion order and arithmetic within a
+      // frame are unchanged from the serial implementation.
+      std::atomic<int32_t> nextFrame(0);
+      const auto worker = [&]() {
+        for (;;) {
+          const auto frameIndex =
+            nextFrame.fetch_add(1, std::memory_order_relaxed);
+          if (frameIndex >= dec.frameCount()) { break; }
+          convert->convert(dec[frameIndex]);
+        }
+      };
+      std::vector<std::thread> workers;
+      workers.reserve(workerCount - 1);
+      for (int32_t i = 1; i < workerCount; ++i) {
+        workers.emplace_back(worker);
+      }
+      worker();
+      for (auto& thread : workers) { thread.join(); }
+      dec.colourSpace() = params.outputAttributeColourSpace_;
+    }
 #endif
-    convert->convert(dec);
   }
   // Resolution conversion
   if ((videoWidth != sourceWidth) || (videoHeight != sourceHeight)) {

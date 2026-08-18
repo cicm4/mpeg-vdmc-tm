@@ -59,6 +59,7 @@ struct Parameters {
   std::string                 sourceTexturePath      = {};
   int32_t                     startFrame             = 0;
   int32_t                     frameCount             = 0;
+  int32_t                     outputThreadCount      = 0;
   double                      framerate              = 30.;
   bool                        verbose                = false;
   bool                        checksum               = true;
@@ -118,6 +119,10 @@ parseParameters(int argc, char* argv[], Parameters& params) try {
       params.decodedMaterialLibPath,  
       params.decodedMaterialLibPath, 
       "Decoded materials")
+    ("outputThreadCount",
+      params.outputThreadCount,
+      params.outputThreadCount,
+      "Output workers (0: automatic, capped at 8; 1: serial)")
     ("dequantizeUV",
       decParams.dequantizeUV, 
       decParams.dequantizeUV,
@@ -159,8 +164,12 @@ parseParameters(int argc, char* argv[], Parameters& params) try {
       "HDRTools decode cfg") 
     ("textureVideoUpsampleFilter", 
       decParams.textureVideoUpsampleFilter, 
-      decParams.textureVideoUpsampleFilter, 
+      decParams.textureVideoUpsampleFilter,
       "Chroma upsample filter in [0;7]")
+    ("textureVideoConversionThreadCount",
+      decParams.textureVideoConversionThreadCount,
+      decParams.textureVideoConversionThreadCount,
+      "Texture conversion workers (0: automatic, capped at 8; 1: serial)")
     ("textureVideoFullRange", 
       decParams.textureVideoFullRange, 
       decParams.textureVideoFullRange, 
@@ -411,7 +420,8 @@ decompress(const Parameters& params) {
     if (!reconstruct.save(params.decodedMeshPath,
                           params.decodedTexturePath,
                           params.decodedMaterialLibPath,
-                          params.startFrame + totalDecodedFrameCount)) {
+                          params.startFrame + totalDecodedFrameCount,
+                          params.outputThreadCount)) {
       std::cerr << "Error: can't save decoded sequence \n";
       return false;
     }
