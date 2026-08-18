@@ -669,6 +669,9 @@ GeometryParametrization::Deform(
   std::vector<int32_t> missedVertices;
   std::vector<int32_t> vadj;
   double               smoothCoeff = params.geometrySmoothingCoeffcient;
+  // Normalized triangle normals have a dot product in [-1, 1].
+  const bool checkTriangleNormalInversion =
+    params.smoothDeformTriangleNormalFlipThreshold > -1.0;
   for (int32_t it = 0; it < params.geometryFittingIterationCount; ++it) {
     if (params.smoothDeformUpdateNormals) {
 #if PREPROCESSING_VERBOSE
@@ -686,13 +689,15 @@ GeometryParametrization::Deform(
     std::cout << "\t Updating missed vertices...";
 #endif
     missedVertices.resize(0);
-    for (int32_t vindex = 0; vindex < pointCount; ++vindex) {
-      if (CheckTriangleNormalInversion(vindex,
-                                       output,
-                                       vertexToTriangleOutput,
-                                       initialTriangleNormals,
-                                       params)) {
-        missedVertices.push_back(vindex);
+    if (checkTriangleNormalInversion) {
+      for (int32_t vindex = 0; vindex < pointCount; ++vindex) {
+        if (CheckTriangleNormalInversion(vindex,
+                                         output,
+                                         vertexToTriangleOutput,
+                                         initialTriangleNormals,
+                                         params)) {
+          missedVertices.push_back(vindex);
+        }
       }
     }
 
@@ -700,14 +705,16 @@ GeometryParametrization::Deform(
          ++i) {
       output.setPoint(i, output.point(i) - initialPositions[i]);
     }
-    UpdateMissedVertices(vertexToTriangleOutput,
-                         isBoundaryVertex,
-                         missedVertices,
-                         output,
-                         vadj,
-                         vtags,
-                         ttags,
-                         params);
+    if (!missedVertices.empty()) {
+      UpdateMissedVertices(vertexToTriangleOutput,
+                           isBoundaryVertex,
+                           missedVertices,
+                           output,
+                           vadj,
+                           vtags,
+                           ttags,
+                           params);
+    }
 #if PREPROCESSING_VERBOSE
     std::cout << '[' << missedVertices.size() << ']';
     std::cout << "\t Smoothing[" << smoothCoeff << "]...";
