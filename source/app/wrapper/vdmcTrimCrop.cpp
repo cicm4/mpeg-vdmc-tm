@@ -293,7 +293,6 @@ loadMesh(const std::string&           path,
 
 static bool
 run(const Parameters& p) {
-  if (!p.probe) return fail("--probe=1 is required");
   // ---- argument checks --------------------------------------------------
   if (p.srcMesh.empty()) return fail("--srcMesh is required");
   if (!p.probe && p.dstMesh.empty()) return fail("--dstMesh is required");
@@ -553,6 +552,229 @@ run(const Parameters& p) {
     return true;
   }
 
+  // ---- destination checks ----------------------------------------------
+  struct Dst {
+    std::string mesh, tex, mtl;
+  };
+  std::vector<Dst> dsts(kCount);
+  for (int32_t i = 0; i < kCount; ++i) {
+    Dst& d = dsts[i];
+    d.mesh = expandAbs(p.dstMesh, p.dstStartFrameIndex + i);
+    if (carry) {
+      d.tex = expandAbs(p.dstTex, p.dstStartFrameIndex + i);
+      if (isObj) {
+        d.mtl = fs::path(d.mesh).replace_extension(".mtl").string();
+        // The repo's OBJ/MTL readers split names on " ,;:/".
+        for (const std::string* path : {&d.tex, &d.mtl})
+          if (fs::path(*path).filename().string().find_first_of(" ,;:")
+              != std::string::npos)
+            return fail("OBJ output file names cannot contain spaces, ',', "
+                        "';' or ':' (the MTL reader splits on them): "
+                        + *path);
+        if (canonicalKey(fs::path(d.tex).parent_path().string())
+            != canonicalKey(fs::path(d.mesh).parent_path().string()))
+          return fail("--dstTex must be in the same directory as --dstMesh "
+                      "for OBJ output (the MTL reader cannot follow paths): "
+                      + d.tex);
+      }
+    }
+  }
+  std::set<std::string> sources;
+  for (int32_t k = 0; k < n; ++k) {
+    const std::string m = vmesh::expandNum(p.srcMesh, s0 + k);
+    if (fs::exists(m)) sources.insert(canonicalKey(m));
+    if (isObj) {
+      // Frames outside the range are not scanned; protect their usual
+      // same-stem material file.
+      const std::string mtl = fs::path(m).replace_extension(".mtl").string();
+      if (fs::exists(mtl)) sources.insert(canonicalKey(mtl));
+    }
+    if (!p.srcTex.empty()) {
+      const std::string t = vmesh::expandNum(p.srcTex, s0 + k);
+      if (fs::exists(t)) sources.insert(canonicalKey(t));
+    }
+  }
+  for (const auto& f : frames)
+    if (!f.srcMtl.empty() && fs::exists(f.srcMtl))
+      sources.insert(canonicalKey(f.srcMtl));
+  // An existing output MTL could be the material file of a frame outside the
+  // kept range under any name; only then scan those frames for mtllib.
+  bool mtlExists = false;
+  for (const auto& d : dsts) mtlExists |= !d.mtl.empty() && fs::exists(d.mtl);
+  if (mtlExists) {
+    for (int32_t k = 0; k < n; ++k) {
+      if (k >= kStart && k < kStart + kCount) continue;
+      const std::string m = vmesh::expandNum(p.srcMesh, s0 + k);
+      tc::ObjInfo       info;
+      std::string       scanErr;
+      if (!fs::exists(m) || !tc::scanObj(m, info, scanErr)
+          || info.mtllib.empty())
+        continue;
+      const fs::path mtl = fs::path(m).parent_path() / fs::path(info.mtllib);
+      if (fs::exists(mtl)) sources.insert(canonicalKey(mtl.string()));
+    }
+  }
+  // Paths of every source file, to catch hard links to a source.
+  std::vector<std::string> sourcePaths(sources.begin(), sources.end());
+  auto isSource = [&](const std::string& path, const std::string& key) {
+    if (sources.count(key)) return true;
+    std::error_code ec;
+    const auto      links = fs::hard_link_count(path, ec);
+    if (ec || links <= 1) return false;
+    for (const auto& src : sourcePaths)
+      if (fs::equivalent(path, src, ec) && !ec) return true;
+    return false;
+  };
+  std::set<std::string>    seen;
+  std::vector<std::string> linkedOutputs;  // existing outputs with hard links
+  for (const auto& d : dsts) {
+    for (const std::string* path : {&d.mesh, &d.tex, &d.mtl}) {
+      if (path->empty()) continue;
+      const std::string key = canonicalKey(*path);
+      if (!seen.insert(key).second)
+        return fail("two outputs would be written to " + *path);
+      if (fs::exists(*path)) {
+        std::error_code ec;
+        if (fs::hard_link_count(*path, ec) > 1 && !ec) {
+          for (const auto& other : linkedOutputs)
+            if (fs::equivalent(*path, other, ec) && !ec)
+              return fail("outputs " + other + " and " + *path
+                          + " are the same file (hard link)");
+          linkedOutputs.push_back(*path);
+        }
+        if (isSource(*path, key))
+          return fail("output " + *path
+                      + " is a source file of this sequence; refusing to "
+                        "overwrite it");
+        if (!p.overwrite)
+          return fail("output " + *path
+                      + " exists (use --overwrite=1 to replace it)");
+      }
+    }
+  }
+  for (const auto& d : dsts) {
+    for (const std::string* path : {&d.mesh, &d.tex}) {
+      if (path->empty()) continue;
+      std::error_code ec;
+      fs::create_directories(fs::path(*path).parent_path(), ec);
+      if (ec)
+        return fail("cannot create directory "
+                    + fs::path(*path).parent_path().string() + ": "
+                    + ec.message());
+    }
+  }
+
+  // ---- pass 2: write ----------------------------------------------------
+  vmesh::TriangleMesh<double> out;
+  bool                        warnedMaps = false;
+  for (int32_t i = 0; i < kCount; ++i) {
+    const FrameInfo& f = frames[i];
+    const Dst&       d = dsts[i];
+    // OBJ: the texture sits next to the mesh (checked above). PLY: the
+    // TextureFile comment holds the texture path relative to the mesh.
+    std::string texName;
+    if (carry)
+      texName = isObj ? fs::path(d.tex).filename().string()
+                      : fs::path(canonicalKey(d.tex))
+                          .lexically_relative(fs::path(
+                            canonicalKey(fs::path(d.mesh).parent_path().string())))
+                          .generic_string();
+    const std::string mtlName =
+      d.mtl.empty() ? std::string() : fs::path(d.mtl).filename().string();
+    if (carry) {
+      std::error_code ec;
+      fs::copy_file(f.srcTex, d.tex, fs::copy_options::overwrite_existing, ec);
+      if (ec) return fail("cannot copy " + f.srcTex + ": " + ec.message());
+    }
+    if (!crop) {
+      bool ok = true;
+      if (isObj && (carry || p.dropMaterials)) {
+        ok = tc::copyObjRewriting(
+          f.srcMesh, d.mesh, mtlName, f.material, p.dropMaterials, err);
+      } else if (!isObj && (carry || p.dropMaterials)) {
+        ok = tc::copyPlyRewritingTexture(
+          f.srcMesh, d.mesh, texName, p.dropMaterials, err);
+      } else {
+        std::error_code ec;
+        fs::copy_file(
+          f.srcMesh, d.mesh, fs::copy_options::overwrite_existing, ec);
+        if (ec) err = "cannot copy " + f.srcMesh + ": " + ec.message();
+        ok = !ec;
+      }
+      if (!ok) return fail(err);
+    } else {
+      if (!loadMesh(f.srcMesh, mesh, err)) return fail(err);
+      std::vector<uint8_t> own;
+      if (!useShared) own = tc::cropFaceMask(mesh, box);
+      const std::vector<uint8_t>& keep = useShared ? shared : own;
+      if (static_cast<int32_t>(keep.size()) != mesh.triangleCount()
+          || tc::countKept(keep) != f.facesOut)
+        return fail(f.srcMesh + " changed since it was inspected");
+      tc::applyFaceMask(mesh, keep, out, /*perVertexAttrs=*/!isObj);
+      if (isObj) {
+        if (!tc::writeObjExact(out,
+                               d.mesh,
+                               mtlName,
+                               carry ? f.material : std::string(),
+                               err))
+          return fail(err);
+      } else {
+        // The PLY writer always emits "comment TextureFile <lib>"; with no
+        // texture to carry, write to a temporary file and drop that line.
+        std::string target = d.mesh;
+        if (!carry) {
+          for (int k = 0;; ++k) {
+            target = d.mesh + ".vdmcTrimCrop" + std::to_string(k) + ".tmp.ply";
+            std::error_code ec;
+            if (!fs::exists(target, ec) && !ec
+                && !sources.count(canonicalKey(target)))
+              break;
+            if (k > 1000) return fail("cannot pick a temporary file name");
+          }
+        }
+        out.setMaterialLibrary(texName);
+        std::string saveErr;
+        try {
+          if (!out.save(target, true)) saveErr = "cannot write " + target;
+        } catch (const std::exception& e) {
+          saveErr = "cannot write " + target + ": " + e.what();
+        }
+        if (!saveErr.empty()) {
+          std::error_code ec;
+          if (target != d.mesh) fs::remove(target, ec);
+          return fail(saveErr);
+        }
+        if (!carry) {
+          const bool ok =
+            tc::copyPlyRewritingTexture(target, d.mesh, "", true, err);
+          std::error_code ec;
+          fs::remove(target, ec);
+          if (!ok) return fail(err);
+        }
+      }
+    }
+    if (carry && isObj) {
+      bool dropped = false;
+      if (!tc::writeMtl(f.srcMtl, d.mtl, f.material, texName, err, &dropped))
+        return fail(err);
+      if (dropped && !warnedMaps) {
+        warn("texture maps other than map_Kd were removed from the copied "
+             "MTL files (only the --srcTex texture is carried)");
+        warnedMaps = true;
+      }
+    }
+  }
+
+  std::cout << "Wrote:  " << kCount << " frames, output indices "
+            << p.dstStartFrameIndex << ".."
+            << p.dstStartFrameIndex + kCount - 1 << "\n";
+  std::cout << "Encode with: " << shellQuote("--srcMesh=" + p.dstMesh);
+  if (carry) std::cout << " " << shellQuote("--srcAttrs=" + p.dstTex);
+  std::cout << " --startFrameIndex=" << p.dstStartFrameIndex
+            << " --frameCount=" << kCount
+            << " --framerate=" << tc::formatExact(fps)
+            << (crop && !useShared && kCount > 1 ? " --trackedMode=0" : "")
+            << "\n";
   return true;
 }
 

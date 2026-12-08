@@ -26,6 +26,70 @@ The decode can be executed with:
   --decMat=s3c1r3_bask_%04d_dec.mtl \
 ```
 
+## Trim and crop sequences
+
+`vdmcTrimCrop` cuts a mesh sequence by time, like `ffmpeg -ss 00:05 -to 00:10`,
+and crops background with a 3D box (`--crop-bbox`). It runs on the raw
+sequence before encoding; the first kept frame becomes the first frame of the
+encoded sequence (intra). Build it with
+`cmake --build <build dir> --target vdmcTrimCrop`.
+
+```console
+./build/Release/bin/vdmcTrimCrop \
+  --srcMesh=longdress_fr%04d.ply --srcTex=longdress_fr%04d.png \
+  --startFrameIndex=1051 -ss 00:05 -to 00:10 --framerate=30 \
+  --crop-bbox=0,0,0,1023,1023,1023 \
+  --dstMesh=out/longdress_%04d.ply --dstTex=out/longdress_%04d.png
+```
+
+- Time: frame `k` (counted from `--startFrameIndex`) is at `k / framerate`
+  seconds. Frames with `-ss <= t < -to` are kept. `-t D` sets `-to` to
+  `-ss + D` and wins over `-to`. Times use ffmpeg syntax:
+  `[HH:]MM:SS[.frac]` or `seconds[.frac][s|ms|us]`. `--framerate` accepts
+  `30`, `29.97` or `30000/1001`. Selection uses exact source timestamps;
+  ffmpeg can round fractional boundaries differently. The `s|ms|us` suffix
+  is only accepted on plain seconds, not after `MM:SS`. Unlike ffmpeg, `-ss`
+  at or past the end of the sequence is an error (ffmpeg writes an empty
+  output); `-to` past the end is clamped to the last frame, as in ffmpeg.
+- Long options take `--key=value`. `-ss`, `-to` and `-t` take the next
+  argument. `--duration=` is the long form of `-t`.
+- Output frames are renumbered from `--dstStartFrameIndex` (default 0). The
+  tool prints the `--startFrameIndex/--frameCount/--framerate` to pass to
+  `encode`.
+- Without `--crop-bbox`, mesh and texture files are copied byte for byte;
+  only material references change (OBJ `mtllib`/`usemtl` and `.mtl`
+  `map_Kd`, PLY `comment TextureFile`, which holds the texture path relative
+  to the mesh). Other texture maps in a copied `.mtl` are removed, with a
+  warning.
+- Crop keeps a triangle when all three vertices are inside the inclusive
+  box. Triangles crossing the box are dropped whole, without clipping. A
+  frame left with no triangle is an error. If every kept frame has the same
+  connectivity (tracked mesh), the triangles inside the box on every frame
+  are kept on all frames, so the output stays tracked. If no triangle is
+  inside the box on every frame, the tool warns and crops each frame on its
+  own; the output is then no longer tracked, and the printed encode
+  arguments include `--trackedMode=0`. The shared face set can drop
+  triangles that are inside the box on some frames; the tool warns with the
+  count, and `--probe=1` prints both numbers per frame. `--cropPerFrame=1`
+  always crops each frame on its own, keeping every triangle inside the box
+  on that frame.
+- `--probe=1` prints the frame range, face counts and the bounding box of
+  the kept frames, and writes nothing. Use it to pick a box. Frames that can
+  be trimmed but not cropped (see below) are listed with the reason.
+- Textures are copied byte for byte. A textured source needs
+  `--srcTex/--dstTex`, or `--dropMaterials=1` to drop the references.
+  `--srcTex` may be one file for all frames; `--dstTex` must keep its
+  extension (textures are not converted). OBJ textures must be written next
+  to the OBJ. Only single-material meshes can
+  carry a texture.
+- The tool refuses to overwrite a source file, and refuses existing outputs
+  unless `--overwrite=1` is given.
+- Input and output mesh extensions must match. The cropped OBJ is written at
+  full precision. Cropped PLY files are written in binary float64. The repo's
+  PLY reader is slow on per-face UVs, and its OBJ reader does not support
+  vertex colours, `v//vn` faces, polygons or CRLF line endings, so these are
+  rejected when cropping.
+
 ## Runtime configuration and configuration files
 
 To generate the configuration files (conmon test conditions) according to your system paths, the following action must be made: 
