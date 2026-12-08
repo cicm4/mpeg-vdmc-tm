@@ -233,6 +233,108 @@ TEST(TrimCrop, RangeExactBoundaries) {
   EXPECT_EQ(r.start, 31);
 }
 
+TEST(TrimCrop, WriteObjExactRoundTrips) {
+  TriangleMesh<double> m;
+  m.addPoint(0.1, 1884.3812345678901, -2.5e-9);
+  m.addPoint(1.0 / 3.0, 2, 3);
+  m.addPoint(4, 5, 6);
+  m.addTriangle(0, 1, 2);
+  m.addTexCoord(0.123456789012, 0.5);
+  m.addTexCoord(0.25, 0.75);
+  m.addTexCoord(1, 0);
+  m.addTexCoordTriangle(0, 1, 2);
+  const std::string path = tmpPath("exact.obj");
+  std::string       err;
+  ASSERT_TRUE(writeObjExact(m, path, "exact.mtl", "mat", err)) << err;
+  const std::string text = readText(path);
+  EXPECT_NE(text.find("mtllib exact.mtl\n"), std::string::npos);
+  EXPECT_NE(text.find("usemtl mat\n"), std::string::npos);
+  EXPECT_NE(text.find("v 0.1 "), std::string::npos);  // shortest form
+  TriangleMesh<double> r;
+  ASSERT_TRUE(r.load(path));
+  ASSERT_EQ(r.pointCount(), 3);
+  for (int i = 0; i < 3; ++i) EXPECT_EQ(r.point(i), m.point(i));
+  ASSERT_EQ(r.texCoordCount(), 3);
+  for (int i = 0; i < 3; ++i) EXPECT_EQ(r.texCoord(i), m.texCoord(i));
+  EXPECT_EQ(r.texCoordTriangle(0), Vec3<int>(0, 1, 2));
+  std::remove(path.c_str());
+}
+
+TEST(TrimCrop, ScanObj) {
+  const std::string path = tmpPath("scan.obj");
+  ObjInfo           info;
+  std::string       err;
+
+  writeText(path, "mtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl m1\n"
+                  "f 1 2 3\nusemtl m1\nf 1 2 3\n");
+  ASSERT_TRUE(scanObj(path, info, err));
+  EXPECT_EQ(info.mtllib, "a.mtl");
+  EXPECT_EQ(info.materials, (std::vector<std::string>{"m1"}));
+  EXPECT_TRUE(info.unsupported.empty()) << info.unsupported;
+
+  auto flags = [&](const std::string& text) {
+    writeText(path, text);
+    EXPECT_TRUE(scanObj(path, info, err));
+    return !info.unsupported.empty();
+  };
+  EXPECT_TRUE(flags("v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\n"));
+  EXPECT_TRUE(flags("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n"));
+  EXPECT_TRUE(flags("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1 2 3 4\n"));
+  EXPECT_TRUE(flags("v 0 0 0 1 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"));
+  EXPECT_TRUE(flags("v 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nf 1 2 3\r\n"));
+  EXPECT_TRUE(flags("v 0 0 0\n   \nv 1 0 0\nv 0 1 0\nf 1 2 3\n"));
+  EXPECT_TRUE(flags("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2/1 3\n"));
+  EXPECT_FALSE(flags("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/1 2/1 3/1\n"));
+  std::remove(path.c_str());
+}
+
+TEST(TrimCrop, CopyObjRewriting) {
+  const std::string src = tmpPath("copy_src.obj");
+  const std::string dst = tmpPath("copy_dst.obj");
+  std::string       err;
+  const std::string body = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+
+  // Rewrites mtllib, keeps the rest byte for byte.
+  writeText(src, "# c\nmtllib old.mtl\nusemtl m\n" + body);
+  ASSERT_TRUE(copyObjRewriting(src, dst, "new.mtl", "m", false, err));
+  EXPECT_EQ(readText(dst), "# c\nmtllib new.mtl\nusemtl m\n" + body);
+
+  // Inserts mtllib at the top and usemtl before the first face.
+  writeText(src, body);
+  ASSERT_TRUE(copyObjRewriting(src, dst, "new.mtl", "mat0", false, err));
+  EXPECT_EQ(readText(dst),
+            "mtllib new.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl mat0\n"
+            "f 1 2 3\n");
+
+  // Drops material statements.
+  writeText(src, "mtllib old.mtl\nusemtl m\n" + body);
+  ASSERT_TRUE(copyObjRewriting(src, dst, "", "", true, err));
+  EXPECT_EQ(readText(dst), body);
+
+  // No material work: verbatim, including CRLF and a missing final newline.
+  writeText(src, "v 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nf 1 2 3");
+  ASSERT_TRUE(copyObjRewriting(src, dst, "", "", false, err));
+  EXPECT_EQ(readText(dst), "v 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nf 1 2 3");
+  std::remove(src.c_str());
+  std::remove(dst.c_str());
+}
+
+TEST(TrimCrop, ScanObjMatchesLoaderTokenizing) {
+  const std::string path = tmpPath("indent.obj");
+  ObjInfo           info;
+  std::string       err;
+  writeText(path, "  mtllib a b.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\n"
+                  "   usemtl m\n  f 1 2 3 4\n");
+  ASSERT_TRUE(scanObj(path, info, err));
+  EXPECT_EQ(info.mtllib, "a b.mtl");
+  EXPECT_EQ(info.materials, (std::vector<std::string>{"m"}));
+  EXPECT_FALSE(info.unsupported.empty());  // indented quad
+  writeText(path, "v\t0\t0\t0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+  ASSERT_TRUE(scanObj(path, info, err));
+  EXPECT_FALSE(info.unsupported.empty());  // tabs
+  std::remove(path.c_str());
+}
+
 TEST(TrimCrop, LargeTimesDoNotOverflow) {
   int64_t k = 0;
   // 100 hours at 2997002997/100000000 fps: the product exceeds int64.
@@ -253,4 +355,19 @@ TEST(TrimCrop, EmptyFractionAccepted) {
   EXPECT_EQ(v, 5000000);
   EXPECT_FALSE(parseTimeUs(".", v, err));
   EXPECT_FALSE(parseTimeUs("5.x", v, err));
+}
+
+TEST(TrimCrop, CopyObjCollapsesSeveralMtllib) {
+  const std::string src = tmpPath("multi_src.obj");
+  const std::string dst = tmpPath("multi_dst.obj");
+  writeText(src, "mtllib a.mtl\nmtllib b.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\n"
+                 "usemtl m\nf 1 2 3\n");
+  std::string err;
+  ASSERT_TRUE(copyObjRewriting(src, dst, "out.mtl", "m", false, err)) << err;
+  std::string data;
+  ASSERT_TRUE(readFile(dst, data, err));
+  EXPECT_EQ(data, "mtllib out.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl m\n"
+                  "f 1 2 3\n");
+  std::remove(src.c_str());
+  std::remove(dst.c_str());
 }

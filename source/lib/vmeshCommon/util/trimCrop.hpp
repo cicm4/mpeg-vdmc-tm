@@ -628,5 +628,377 @@ struct UnionBox {
   }
 };
 
+//============================================================================
+// Exact OBJ writing: shortest decimal that round-trips each double.
+
+inline std::string
+formatExact(double v) {
+  char buf[64];
+  for (int p = 6; p <= 17; ++p) {
+    snprintf(buf, sizeof(buf), "%.*g", p, v);
+    if (std::strtod(buf, nullptr) == v) break;
+  }
+  return buf;
+}
+
+// Writes `m` as OBJ. If `material` is non-empty, `mtllib` and one
+// `usemtl material` are emitted; otherwise no material statements.
+template<typename T>
+bool
+writeObjExact(const TriangleMesh<T>& m,
+              const std::string&     path,
+              const std::string&     mtllib,
+              const std::string&     material,
+              std::string&           err) {
+  std::ofstream out(path, std::ios::binary);
+  if (!out) {
+    err = "cannot write " + path;
+    return false;
+  }
+  const int32_t pc   = m.pointCount();
+  const bool    vtxC = pc > 0 && m.colourCount() == pc;
+  const bool    hasUV =
+    !m.texCoordTriangles().empty() && m.texCoordCount() > 0;
+  const bool hasIdxN = !m.normalTriangles().empty();
+  if (!material.empty() && !mtllib.empty()) out << "mtllib " << mtllib << '\n';
+  for (int32_t i = 0; i < pc; ++i) {
+    const auto& p = m.point(i);
+    out << "v " << formatExact(p[0]) << ' ' << formatExact(p[1]) << ' '
+        << formatExact(p[2]);
+    if (vtxC) {
+      const auto& c = m.colour(i);
+      out << ' ' << formatExact(c[0]) << ' ' << formatExact(c[1]) << ' '
+          << formatExact(c[2]);
+    }
+    out << '\n';
+  }
+  if (hasUV)
+    for (const auto& uv : m.texCoords())
+      out << "vt " << formatExact(uv[0]) << ' ' << formatExact(uv[1]) << '\n';
+  for (const auto& n : m.normals())
+    out << "vn " << formatExact(n[0]) << ' ' << formatExact(n[1]) << ' '
+        << formatExact(n[2]) << '\n';
+  if (!material.empty()) out << "usemtl " << material << '\n';
+  const int32_t fc = m.triangleCount();
+  for (int32_t f = 0; f < fc; ++f) {
+    const auto t = m.triangle(f);
+    out << 'f';
+    for (int k = 0; k < 3; ++k) {
+      out << ' ' << (t[k] + 1);
+      if (hasUV && hasIdxN)
+        out << '/' << (m.texCoordTriangle(f)[k] + 1) << '/'
+            << (m.normalTriangle(f)[k] + 1);
+      else if (hasUV) out << '/' << (m.texCoordTriangle(f)[k] + 1);
+      else if (hasIdxN) out << "//" << (m.normalTriangle(f)[k] + 1);
+    }
+    out << '\n';
+  }
+  if (!out) {
+    err = "error while writing " + path;
+    return false;
+  }
+  return true;
+}
+
+//============================================================================
+// OBJ text scan.
+
+struct ObjInfo {
+  std::string              mtllib;     // as written after "mtllib "
+  std::vector<std::string> materials;  // distinct usemtl names, in order
+  std::string              unsupported;  // first problem for the loader
+};
+
+inline bool
+readFile(const std::string& path, std::string& data, std::string& err) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    err = "cannot read " + path;
+    return false;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  data = ss.str();
+  return true;
+}
+
+inline std::vector<std::string>
+splitWs(const std::string& s) {
+  std::vector<std::string> out;
+  std::istringstream       is(s);
+  std::string              t;
+  while (is >> t) out.push_back(t);
+  return out;
+}
+
+// Records mtllib and usemtl names, and the first construct that the repo's
+// OBJ loader (TriangleMesh::loadFromOBJ) would silently mis-read.
+inline bool
+scanObj(const std::string& path, ObjInfo& info, std::string& err) {
+  std::string data;
+  if (!readFile(path, data, err)) return false;
+  info = ObjInfo();
+  size_t pos    = 0;
+  int    lineNo = 0;
+  auto   flag   = [&](const std::string& what) {
+    if (info.unsupported.empty())
+      info.unsupported = path + ":" + std::to_string(lineNo) + ": " + what;
+  };
+  while (pos < data.size()) {
+    size_t eol = data.find('\n', pos);
+    if (eol == std::string::npos) eol = data.size();
+    std::string line = data.substr(pos, eol - pos);
+    pos              = eol + 1;
+    ++lineNo;
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+      flag("CRLF line endings");
+    }
+    if (line.empty()) continue;
+    if (line.find_first_not_of(" ,;:/") == std::string::npos) {
+      flag("line with only spaces or separators");
+      continue;
+    }
+    const auto tok = splitWs(line);
+    if (tok.empty() || tok[0][0] == '#') continue;
+    const std::string& kw = tok[0];
+    // Argument text after the keyword (names may contain spaces).
+    const std::string rest =
+      trimSpaces(line.substr(line.find(kw) + kw.size()));
+    if (kw == "mtllib") {
+      info.mtllib = rest;
+      continue;
+    }
+    if (kw == "usemtl") {
+      const std::string name = rest;
+      bool              seen = false;
+      for (const auto& n : info.materials) seen = seen || n == name;
+      if (!seen) info.materials.push_back(name);
+      continue;
+    }
+    // The loader splits on " ,;:/" only, so tabs hide the keyword from it
+    // and leading separators are skipped.
+    if (line.find('\t') != std::string::npos) flag("tab characters");
+    const bool geo = kw == "v" || kw == "vt" || kw == "vn" || kw == "f";
+    if (geo && line.find('#') != std::string::npos) flag("inline comment");
+    if (kw == "v" && tok.size() > 4)
+      flag("vertex with more than 3 values (vertex colours are not "
+           "supported by the OBJ loader; use PLY)");
+    if (kw == "f") {
+      if (tok.size() != 4) {
+        flag("face with " + std::to_string(tok.size() - 1)
+             + " corners (only triangles are supported)");
+        continue;
+      }
+      int form = -1;
+      for (size_t c = 1; c < tok.size(); ++c) {
+        const std::string& corner = tok[c];
+        if (corner.find("//") != std::string::npos) {
+          flag("face corner '" + corner
+               + "' uses v//vn, which the OBJ loader mis-reads");
+          break;
+        }
+        std::vector<std::string> idx;
+        size_t                   p = 0;
+        for (;;) {
+          const size_t q = corner.find('/', p);
+          idx.push_back(corner.substr(p, q - p));
+          if (q == std::string::npos) break;
+          p = q + 1;
+        }
+        bool ok = idx.size() <= 3;
+        for (const auto& s : idx) {
+          int64_t v = 0;
+          ok        = ok && parseDigits(s, v) && v > 0;
+        }
+        if (!ok) {
+          flag("face corner '" + corner
+               + "' (indices must be positive integers)");
+          break;
+        }
+        if (form >= 0 && form != static_cast<int>(idx.size())) {
+          flag("face mixes corner formats");
+          break;
+        }
+        form = static_cast<int>(idx.size());
+      }
+    }
+  }
+  return true;
+}
+
+// Copies an OBJ byte for byte except for material statements:
+//  - dropMaterials: removes mtllib and usemtl lines.
+//  - otherwise, if newMtllib is non-empty: rewrites the mtllib line (or
+//    inserts one at the top) and, when the source has no usemtl, inserts
+//    "usemtl <insertUsemtl>" before the first face.
+inline bool
+copyObjRewriting(const std::string& src,
+                 const std::string& dst,
+                 const std::string& newMtllib,
+                 const std::string& insertUsemtl,
+                 bool               dropMaterials,
+                 std::string&       err) {
+  std::string data;
+  if (!readFile(src, data, err)) return false;
+  bool hasMtllib = false, hasUsemtl = false;
+  {
+    size_t pos = 0;
+    while (pos < data.size()) {
+      size_t eol = data.find('\n', pos);
+      if (eol == std::string::npos) eol = data.size();
+      const std::string kw = splitWs(data.substr(pos, eol - pos)).empty()
+                               ? std::string()
+                               : splitWs(data.substr(pos, eol - pos))[0];
+      hasMtllib            = hasMtllib || kw == "mtllib";
+      hasUsemtl            = hasUsemtl || kw == "usemtl";
+      pos                  = eol + 1;
+    }
+  }
+  std::string out;
+  out.reserve(data.size() + 128);
+  const bool carry = !dropMaterials && !newMtllib.empty();
+  if (carry && !hasMtllib) out += "mtllib " + newMtllib + "\n";
+  bool   usemtlDone    = hasUsemtl || insertUsemtl.empty() || !carry;
+  bool   mtllibWritten = false;  // several mtllib lines collapse into one
+  size_t pos           = 0;
+  while (pos < data.size()) {
+    size_t eol = data.find('\n', pos);
+    const bool hasNl = eol != std::string::npos;
+    if (!hasNl) eol = data.size();
+    std::string line = data.substr(pos, eol - pos);
+    pos              = eol + 1;
+    const bool  cr   = !line.empty() && line.back() == '\r';
+    const auto  tok  = splitWs(line);
+    const std::string kw  = tok.empty() ? std::string() : tok[0];
+    const std::string nl  = std::string(cr ? "\r" : "") + (hasNl ? "\n" : "");
+    if (kw == "mtllib") {
+      if (carry) {
+        if (!mtllibWritten) out += "mtllib " + newMtllib + nl;
+        mtllibWritten = true;
+      } else if (!dropMaterials) {
+        out += line + (hasNl ? "\n" : "");
+      }
+      continue;
+    }
+    if (kw == "usemtl" && dropMaterials) continue;
+    if (kw == "f" && !usemtlDone) {
+      out += "usemtl " + insertUsemtl + (cr ? "\r\n" : "\n");
+      usemtlDone = true;
+    }
+    out += line + (hasNl ? "\n" : "");
+  }
+  std::ofstream o(dst, std::ios::binary);
+  if (!o) {
+    err = "cannot write " + dst;
+    return false;
+  }
+  o << out;
+  if (!o) {
+    err = "error while writing " + dst;
+    return false;
+  }
+  return true;
+}
+
+//============================================================================
+// MTL helpers.
+
+// Keyword (first whitespace token) and the trimmed text after it.
+inline std::string
+lineKeyword(const std::string& line, std::string* rest = nullptr) {
+  const auto tok = splitWs(line);
+  if (tok.empty()) return std::string();
+  if (rest) *rest = trimSpaces(line.substr(line.find(tok[0]) + tok[0].size()));
+  return tok[0];
+}
+
+// Name of the first "newmtl" in an MTL file, or "" if none / unreadable.
+inline std::string
+firstMaterialName(const std::string& mtlPath) {
+  std::string data, err;
+  if (!readFile(mtlPath, data, err)) return std::string();
+  std::istringstream is(data);
+  std::string        line, rest;
+  while (std::getline(is, line))
+    if (lineKeyword(line, &rest) == "newmtl") return rest;
+  return std::string();
+}
+
+// MTL statements that reference other image files (relative to the source
+// MTL, so they would dangle next to the output).
+inline bool
+isTextureMapKeyword(const std::string& kw) {
+  return kw.compare(0, 4, "map_") == 0 || kw == "bump" || kw == "disp"
+         || kw == "decal" || kw == "refl" || kw == "norm";
+}
+
+// Writes dstMtl. If srcMtl is readable it is copied, the map_Kd of
+// `material` is set to `texture` (the map_Kd line, or the whole material, is
+// added if missing) and other texture-map statements are removed (they point
+// at files next to the source); *droppedMaps tells whether any was removed.
+// Otherwise a minimal MTL with that material is generated.
+inline bool
+writeMtl(const std::string& srcMtl,
+         const std::string& dstMtl,
+         const std::string& material,
+         const std::string& texture,
+         std::string&       err,
+         bool*              droppedMaps = nullptr) {
+  if (droppedMaps) *droppedMaps = false;
+  std::string data, readErr;
+  std::string out;
+  if (!srcMtl.empty() && readFile(srcMtl, data, readErr)) {
+    std::istringstream is(data);
+    std::string        line, rest;
+    bool               inBlock = false, done = false;
+    while (std::getline(is, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      const std::string kw = lineKeyword(line, &rest);
+      if (kw == "newmtl") {
+        if (inBlock && !done) {
+          out += "map_Kd " + texture + "\n";
+          done = true;
+        }
+        inBlock = rest == material;
+      } else if (kw == "map_Kd" && inBlock) {
+        if (!done) out += "map_Kd " + texture + "\n";
+        done = true;
+        continue;
+      } else if (isTextureMapKeyword(kw)) {
+        if (droppedMaps) *droppedMaps = true;
+        continue;
+      }
+      out += line + "\n";
+    }
+    if (inBlock && !done) {
+      out += "map_Kd " + texture + "\n";
+      done = true;
+    }
+    if (!done) {
+      // The OBJ names a material the source MTL does not define: add it.
+      out += "\nnewmtl " + material + "\nmap_Kd " + texture + "\n";
+    }
+  } else {
+    std::ostringstream m;
+    m << "newmtl " << material << "\n"
+      << "Ka 1.0 1.0 1.0\nKd 1.0 1.0 1.0\nKs 1.0 1.0 1.0\n"
+      << "Tr 1.0\nillum 2\nNs 0.0\n"
+      << "map_Kd " << texture << "\n";
+    out = m.str();
+  }
+  std::ofstream o(dstMtl, std::ios::binary);
+  if (!o) {
+    err = "cannot write " + dstMtl;
+    return false;
+  }
+  o << out;
+  if (!o) {
+    err = "error while writing " + dstMtl;
+    return false;
+  }
+  return true;
+}
+
 }  // namespace trimcrop
 }  // namespace vmesh
