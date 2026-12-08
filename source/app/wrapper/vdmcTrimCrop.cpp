@@ -290,3 +290,281 @@ loadMesh(const std::string&           path,
 }
 
 //============================================================================
+
+static bool
+run(const Parameters& p) {
+  if (!p.probe) return fail("--probe=1 is required");
+  // ---- argument checks --------------------------------------------------
+  if (p.srcMesh.empty()) return fail("--srcMesh is required");
+  if (!p.probe && p.dstMesh.empty()) return fail("--dstMesh is required");
+  if (!p.probe && p.srcTex.empty() != p.dstTex.empty())
+    return fail("--srcTex and --dstTex must be given together");
+  if (p.startFrameIndex < 0 || p.frameCount < 0 || p.dstStartFrameIndex < 0)
+    return fail("frame indices and counts must be >= 0");
+  const std::string ext = meshExt(p.srcMesh);
+  if (ext != "obj" && ext != "ply")
+    return fail("--srcMesh must end in .obj or .ply (lowercase)");
+  if (!p.probe && meshExt(p.dstMesh) != ext)
+    return fail("--dstMesh must have the same extension as --srcMesh (."
+                + ext + "); format conversion is not supported");
+  const bool isObj = ext == "obj";
+  const bool crop  = !p.cropBbox.empty();
+  const bool carry = !p.srcTex.empty() && !p.probe;
+  if (carry && p.dropMaterials)
+    return fail("--dropMaterials cannot be combined with --srcTex/--dstTex");
+  if (carry && meshExt(p.dstTex) != meshExt(p.srcTex))
+    return fail("--dstTex must have the same extension as --srcTex; textures "
+                "are copied, not converted");
+
+  std::string     err, warnMsg;
+  tc::TrimRequest req;
+  if (!tc::parseFrameRate(p.framerate, req.fpsNum, req.fpsDen, err))
+    return fail(err);
+  if (!p.ss.empty()) {
+    req.hasSs = true;
+    if (!tc::parseTimeUs(p.ss, req.ssUs, err)) return fail("-ss: " + err);
+  }
+  if (!p.to.empty()) {
+    req.hasTo = true;
+    if (!tc::parseTimeUs(p.to, req.toUs, err)) return fail("-to: " + err);
+  }
+  if (!p.duration.empty()) {
+    req.hasT = true;
+    if (!tc::parseTimeUs(p.duration, req.tUs, err)) return fail("-t: " + err);
+  }
+  tc::CropBox box;
+  if (crop && !tc::parseCropBox(p.cropBbox, box, err)) return fail(err);
+
+  // ---- source length ----------------------------------------------------
+  const int32_t s0         = p.startFrameIndex;
+  const bool    srcPattern = hasPattern(p.srcMesh);
+  int32_t       n          = p.frameCount;
+  if (!srcPattern) {
+    if (n > 1)
+      return fail("--srcMesh has no frame pattern (e.g. %04d) but "
+                  "--frameCount is "
+                  + std::to_string(n));
+    n = 1;
+  } else if (n == 0) {
+    while (n < std::numeric_limits<int32_t>::max() - s0
+           && fs::exists(vmesh::expandNum(p.srcMesh, s0 + n)))
+      ++n;
+    if (n == 0)
+      return fail("no source mesh at " + vmesh::expandNum(p.srcMesh, s0)
+                  + "; set --startFrameIndex to the number of the first file");
+  }
+
+  if (static_cast<int64_t>(s0) + n - 1 > std::numeric_limits<int32_t>::max())
+    return fail("--startFrameIndex + --frameCount overflows the frame index");
+  int32_t kStart = 0, kCount = 0;
+  if (!tc::resolveTrimRange(n, req, kStart, kCount, err, warnMsg))
+    return fail(err);
+  if (!warnMsg.empty()) warn(warnMsg);
+  if (static_cast<int64_t>(p.dstStartFrameIndex) + kCount - 1
+      > std::numeric_limits<int32_t>::max())
+    return fail("--dstStartFrameIndex + kept frames overflows the frame index");
+
+  if (kCount > 1) {
+    if (!p.probe && !hasPattern(p.dstMesh))
+      return fail("--dstMesh needs a frame pattern (e.g. out_%04d." + ext
+                  + ") when several frames are kept");
+    if (carry && !hasPattern(p.dstTex))
+      return fail("--dstTex needs a frame pattern when several frames are "
+                  "kept");
+  }
+
+  // ---- pass 1: inspect every kept frame --------------------------------
+  std::vector<FrameInfo>       frames(kCount);
+  tc::UnionBox                 ubox;
+  bool                         sameConn = true;
+  std::vector<vmesh::Vec3<int>> firstTris;
+  std::vector<uint8_t>         shared;
+  vmesh::TriangleMesh<double>  mesh;
+  const bool                   load = crop || p.probe;
+  for (int32_t i = 0; i < kCount; ++i) {
+    FrameInfo& f = frames[i];
+    f.srcIndex   = s0 + kStart + i;
+    f.srcMesh    = expandAbs(p.srcMesh, f.srcIndex);
+    if (!fs::exists(f.srcMesh))
+      return fail("missing source mesh " + f.srcMesh);
+    if (!p.srcTex.empty()) {
+      f.srcTex = expandAbs(p.srcTex, f.srcIndex);
+      if (!fs::exists(f.srcTex))
+        return fail("missing source texture " + f.srcTex);
+    }
+    if (isObj) {
+      tc::ObjInfo info;
+      if (!tc::scanObj(f.srcMesh, info, err)) return fail(err);
+      if (load && !info.unsupported.empty()) {
+        if (crop) return fail(info.unsupported);
+        f.notCroppable = info.unsupported;
+      }
+      const bool references = !info.mtllib.empty() || !info.materials.empty();
+      if (!info.mtllib.empty())
+        f.srcMtl =
+          (fs::path(f.srcMesh).parent_path() / fs::path(info.mtllib)).string();
+      if (carry) {
+        if (info.materials.size() > 1)
+          return fail(f.srcMesh + " uses " + std::to_string(info.materials.size())
+                      + " materials; only single-texture meshes are supported");
+        f.material = info.materials.size() == 1 ? info.materials[0]
+                                                : tc::firstMaterialName(f.srcMtl);
+        if (f.material.empty()) f.material = "material0000";
+      } else if (references && !p.dropMaterials && !p.probe) {
+        return fail(f.srcMesh
+                    + " references a material; pass --srcTex/--dstTex to "
+                      "carry its texture or --dropMaterials=1 to drop it");
+      }
+    } else {
+      tc::PlyInfo info;
+      if (!tc::scanPlyHeader(f.srcMesh, info, err)) return fail(err);
+      if (load) {
+        std::string why = tc::plyUnsupported(info);
+        if (!why.empty()) why = f.srcMesh + ": " + why;
+        else if (!tc::checkPlyFaceLists(f.srcMesh, info, err)) why = err;
+        if (!why.empty()) {
+          if (crop) return fail(why);
+          f.notCroppable = why;
+        }
+      }
+      if (!carry && info.hasTextureFile && !info.textureFile.empty()
+          && !p.dropMaterials && !p.probe)
+        return fail(f.srcMesh
+                    + " names a texture (comment TextureFile); pass "
+                      "--srcTex/--dstTex to carry it or --dropMaterials=1 "
+                      "to drop it");
+    }
+    if (!load || !f.notCroppable.empty()) continue;
+    if (!loadMesh(f.srcMesh, mesh, err)) {
+      if (crop) return fail(err);
+      f.notCroppable = err;  // probe without a box: report, keep going
+      continue;
+    }
+    ubox.add(mesh);
+    f.facesIn = mesh.triangleCount();
+    if (!crop) {
+      f.facesOut = f.facesIn;
+      continue;
+    }
+    // Per-frame masks are recomputed in pass 2; only the shared one is kept.
+    const std::vector<uint8_t> mask = tc::cropFaceMask(mesh, box);
+    f.facesOut                      = tc::countKept(mask);
+    if (i == 0) {
+      firstTris = mesh.triangles();
+      shared    = mask;
+    } else if (sameConn && mesh.triangles() == firstTris) {
+      for (size_t t = 0; t < shared.size(); ++t) shared[t] &= mask[t];
+    } else if (sameConn) {
+      sameConn = false;
+      firstTris.clear();
+      shared.clear();
+    }
+  }
+  // A tracked mesh (same connectivity on every kept frame) gets one face set:
+  // the triangles inside the box on every frame. If that set is empty, fall
+  // back to per-frame face sets (the output is then no longer tracked).
+  bool useShared = crop && sameConn && kCount > 1 && !p.cropPerFrame;
+  if (useShared) {
+    const int64_t kept = tc::countKept(shared);
+    bool everyFrameKeeps = true;
+    for (const auto& f : frames) everyFrameKeeps &= f.facesOut > 0;
+    if (kept == 0) {
+      // Skip the warning when the per-frame crop is about to fail anyway.
+      if (everyFrameKeeps || p.probe)
+        warn("the frames share one connectivity (tracked mesh) but no "
+             "triangle is inside the box on every frame; cropping each frame "
+             "on its own, so the output connectivity changes from frame to "
+             "frame");
+      useShared = false;
+    } else {
+      int64_t worst = 0, worstFrame = 0;
+      for (auto& f : frames) {
+        f.facesOwn = f.facesOut;
+        f.facesOut = kept;
+        if (f.facesOwn - kept > worst) {
+          worst      = f.facesOwn - kept;
+          worstFrame = f.srcIndex;
+        }
+      }
+      if (worst > 0)
+        warn("the shared face set (tracked mesh) drops up to "
+             + std::to_string(worst) + " faces that are inside the box on "
+             "their own frame (frame " + std::to_string(worstFrame)
+             + "): a triangle is kept only if it is inside on every kept "
+               "frame. Use --cropPerFrame=1 to keep them (the output is "
+               "then no longer tracked)");
+    }
+  }
+  if (crop && !useShared && !p.probe) {
+    for (const auto& f : frames)
+      if (f.facesOut == 0)
+        return fail("--crop-bbox keeps no triangle of frame "
+                    + std::to_string(f.srcIndex) + " (" + f.srcMesh + ")");
+  }
+
+  // ---- summary ----------------------------------------------------------
+  const double fps = double(req.fpsNum) / double(req.fpsDen);
+  std::cout << "Source: " << n << " frames from index " << s0 << " at "
+            << req.fpsNum << "/" << req.fpsDen << " fps\n";
+  std::cout << "Kept:   " << kCount << " frames, source indices "
+            << s0 + kStart << ".." << s0 + kStart + kCount - 1 << " (t = "
+            << kStart / fps << " s .. " << (kStart + kCount) / fps
+            << " s, end exclusive)\n";
+  int32_t loaded = 0;
+  for (const auto& f : frames) loaded += f.notCroppable.empty() ? 1 : 0;
+  if (load && loaded > 0) {
+    int64_t inMin = std::numeric_limits<int64_t>::max(), inMax = 0;
+    int64_t outMin = std::numeric_limits<int64_t>::max(), outMax = 0;
+    for (const auto& f : frames) {
+      if (!f.notCroppable.empty()) continue;
+      inMin  = std::min(inMin, f.facesIn);
+      inMax  = std::max(inMax, f.facesIn);
+      outMin = std::min(outMin, f.facesOut);
+      outMax = std::max(outMax, f.facesOut);
+    }
+    std::cout << "Faces:  " << inMin << ".." << inMax << " per frame in";
+    if (crop)
+      std::cout << ", " << outMin << ".." << outMax << " kept"
+                << (useShared ? " (shared face set, tracked mesh)" : "");
+    std::cout << "\nBBox:   " << tc::formatExact(ubox.min[0]) << ","
+              << tc::formatExact(ubox.min[1]) << ","
+              << tc::formatExact(ubox.min[2]) << ","
+              << tc::formatExact(ubox.max[0]) << ","
+              << tc::formatExact(ubox.max[1]) << ","
+              << tc::formatExact(ubox.max[2])
+              << " (union of kept source frames)\n";
+  }
+  if (p.probe) {
+    for (const auto& f : frames) {
+      if (!f.notCroppable.empty()) {
+        std::cout << "  frame " << f.srcIndex
+                  << ": can be trimmed but not cropped: " << f.notCroppable
+                  << '\n';
+        continue;
+      }
+      std::cout << "  frame " << f.srcIndex << ": " << f.facesIn << " faces";
+      if (crop && useShared)
+        std::cout << ", " << f.facesOwn << " inside the box, " << f.facesOut
+                  << " kept (shared face set)";
+      else if (crop)
+        std::cout << ", " << f.facesOut << " inside the box";
+      std::cout << '\n';
+    }
+    return true;
+  }
+
+  return true;
+}
+
+//============================================================================
+
+int
+main(int argc, char* argv[]) {
+  std::cout << "MPEG VMESH version " << ::vmesh::version << '\n';
+  Parameters p;
+  bool       help = false;
+  if (!checkArgv(argc, argv) || !parseParameters(argc, argv, p, help))
+    return 1;
+  if (help) return 0;
+  return run(p) ? 0 : 1;
+}

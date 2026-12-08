@@ -129,6 +129,16 @@ if ( BUILD_WRAPPER_APPS )
                                ${CMAKE_SOURCE_DIR}/source/lib/vmeshCommon/util
                                ${CMAKE_SOURCE_DIR}/dependencies/tinyply/source )
 
+  # Trim (by time) and crop (by 3D box) mesh sequences
+  create_executable( NAME      vdmcTrimCrop
+                     SOURCES   wrapper/vdmcTrimCrop.cpp
+                     LIBRARIES po vmeshCommon
+                     INCLUDES  ${CMAKE_SOURCE_DIR}/source/lib/vmeshCommon
+                               ${CMAKE_SOURCE_DIR}/source/lib/vmeshCommon/util
+                               ${CMAKE_SOURCE_DIR}/dependencies/tinyply/source )
+  # HM forces C++14 globally; this tool uses <filesystem>.
+  set_target_properties( vdmcTrimCrop PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON )
+
   # Draco Encoder/decoder
   create_executable( NAME      decodeDraco 
                      SOURCES   wrapper/dracoDecoder.cpp 
