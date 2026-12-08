@@ -233,6 +233,129 @@ TEST(TrimCrop, RangeExactBoundaries) {
   EXPECT_EQ(r.start, 31);
 }
 
+TEST(TrimCrop, CropBoxParsing) {
+  CropBox     b;
+  std::string err;
+  ASSERT_TRUE(parseCropBox("-1, -2,-3, 1,2 ,3", b, err)) << err;
+  EXPECT_EQ(b.min[0], -1);
+  EXPECT_EQ(b.min[2], -3);
+  EXPECT_EQ(b.max[1], 2);
+  EXPECT_TRUE(parseCropBox("0,0,0,0,1,1", b, err));  // min == max allowed
+  EXPECT_FALSE(parseCropBox("1,2,3,4,5", b, err));
+  EXPECT_FALSE(parseCropBox("1,2,3,4,5,6,7", b, err));
+  EXPECT_FALSE(parseCropBox("2,0,0,1,1,1", b, err));  // xmin > xmax
+  EXPECT_FALSE(parseCropBox("nan,0,0,1,1,1", b, err));
+  EXPECT_FALSE(parseCropBox("inf,0,0,1,1,1", b, err));
+  EXPECT_FALSE(parseCropBox("a,0,0,1,1,1", b, err));
+  EXPECT_FALSE(parseCropBox("0,,0,1,1,1", b, err));
+}
+
+TEST(TrimCrop, FaceMask) {
+  const auto  m = sampleMesh();
+  CropBox     b;
+  std::string err;
+  ASSERT_TRUE(parseCropBox("0,0,0,1,1,1", b, err));  // boundary inclusive
+  auto keep = cropFaceMask(m, b);
+  EXPECT_EQ(keep, (std::vector<uint8_t>{1, 1, 0}));
+  ASSERT_TRUE(parseCropBox("0,0,0,0.9,1,1", b, err));  // v1, v3 outside
+  keep = cropFaceMask(m, b);
+  EXPECT_EQ(keep, (std::vector<uint8_t>{0, 0, 0}));
+  // A box strictly inside a triangle (no vertex inside) drops it.
+  ASSERT_TRUE(parseCropBox("0.1,0.1,-1,0.2,0.2,1", b, err));
+  keep = cropFaceMask(m, b);
+  EXPECT_EQ(countKept(keep), 0);
+}
+
+TEST(TrimCrop, CompactionPositionsUVsNormalsMaterials) {
+  auto m = sampleMesh();
+  // Indexed UVs: one UV per corner.
+  for (int i = 0; i < 9; ++i) m.addTexCoord(0.1 * i, 0.2 * i);
+  m.addTexCoordTriangle(0, 1, 2);
+  m.addTexCoordTriangle(3, 4, 5);
+  m.addTexCoordTriangle(6, 7, 8);
+  // Indexed normals, shared.
+  m.addNormal(0, 0, 1);
+  m.addNormal(1, 0, 0);
+  m.addNormalTriangle(0, 0, 0);
+  m.addNormalTriangle(0, 0, 0);
+  m.addNormalTriangle(1, 1, 1);
+  for (int i = 0; i < 7; ++i) m.addColour(i, i, i);
+  m.addMaterialIdx(0);
+  m.addMaterialIdx(0);
+  m.addMaterialIdx(1);
+  m.setMaterialNames({"a", "b"});
+
+  TriangleMesh<double> out;
+  applyFaceMask(m, std::vector<uint8_t>{0, 0, 1}, out);
+  ASSERT_EQ(out.pointCount(), 3);
+  ASSERT_EQ(out.triangleCount(), 1);
+  EXPECT_EQ(out.point(0), Vec3<double>(5, 5, 5));
+  EXPECT_EQ(out.triangle(0), Vec3<int>(0, 1, 2));
+  EXPECT_EQ(out.colourCount(), 3);
+  EXPECT_EQ(out.colour(0), Vec3<double>(4, 4, 4));
+  ASSERT_EQ(out.texCoordCount(), 3);
+  EXPECT_DOUBLE_EQ(out.texCoord(0)[0], 0.6);
+  EXPECT_EQ(out.texCoordTriangle(0), Vec3<int>(0, 1, 2));
+  ASSERT_EQ(out.normalCount(), 1);
+  EXPECT_EQ(out.normal(0), Vec3<double>(1, 0, 0));
+  EXPECT_EQ(out.normalTriangle(0), Vec3<int>(0, 0, 0));
+  ASSERT_EQ(out.materialIdxs().size(), 1u);
+  EXPECT_EQ(out.materialIdxs()[0], 1);
+  EXPECT_EQ(out.materialNames().size(), 2u);
+  std::string err;
+  EXPECT_TRUE(validateMesh(out, err)) << err;
+}
+
+TEST(TrimCrop, CompactionPerVertexUVsAndNormals) {
+  auto m = sampleMesh();
+  for (int i = 0; i < 7; ++i) {
+    m.addTexCoord(0.1 * i, 0.0);  // per-vertex (PLY texture_u/v)
+    m.addNormal(0, 0, i);         // per-vertex normals
+  }
+  TriangleMesh<double> out;
+  applyFaceMask(m, std::vector<uint8_t>{1, 1, 0}, out);
+  ASSERT_EQ(out.pointCount(), 4);
+  ASSERT_EQ(out.texCoordCount(), 4);
+  ASSERT_EQ(out.texCoordTriangles().size(), 2u);  // now indexed
+  EXPECT_EQ(out.texCoordTriangles(), out.triangles());
+  EXPECT_DOUBLE_EQ(out.texCoord(out.triangle(1)[1])[0], 0.3);  // v3
+  ASSERT_EQ(out.normalCount(), 4);
+  EXPECT_TRUE(out.normalTriangles().empty());
+  EXPECT_EQ(out.normal(out.triangle(1)[1]), Vec3<double>(0, 0, 3));
+}
+
+TEST(TrimCrop, ConnectivityAndValidation) {
+  auto a = sampleMesh();
+  auto b = sampleMesh();
+  b.point(0) = Vec3<double>(9, 9, 9);
+  EXPECT_TRUE(sameConnectivity(a, b));
+  b.triangles()[0] = Vec3<int>(0, 2, 1);
+  EXPECT_FALSE(sameConnectivity(a, b));
+
+  std::string err;
+  EXPECT_TRUE(validateMesh(a, err));
+  a.triangles()[2] = Vec3<int>(4, 5, 7);
+  EXPECT_FALSE(validateMesh(a, err));
+  TriangleMesh<double> empty;
+  EXPECT_FALSE(validateMesh(empty, err));
+  auto c = sampleMesh();
+  c.addTexCoord(0, 0);
+  c.addTexCoordTriangle(0, 0, 0);  // 1 UV face for 3 faces
+  EXPECT_FALSE(validateMesh(c, err));
+}
+
+TEST(TrimCrop, UnionBoxNegative) {
+  TriangleMesh<double> m;
+  m.addPoint(-3, -2, -1);
+  m.addPoint(-1, -5, -2);
+  UnionBox u;
+  u.add(m);
+  EXPECT_EQ(u.min[0], -3);
+  EXPECT_EQ(u.min[1], -5);
+  EXPECT_EQ(u.max[0], -1);
+  EXPECT_EQ(u.max[2], -1);
+}
+
 TEST(TrimCrop, WriteObjExactRoundTrips) {
   TriangleMesh<double> m;
   m.addPoint(0.1, 1884.3812345678901, -2.5e-9);
@@ -469,6 +592,23 @@ TEST(TrimCrop, EmptyFractionAccepted) {
   EXPECT_EQ(v, 5000000);
   EXPECT_FALSE(parseTimeUs(".", v, err));
   EXPECT_FALSE(parseTimeUs("5.x", v, err));
+}
+
+TEST(TrimCrop, ObjFacesWithoutUVsStayWithoutUVs) {
+  // OBJ "f 1 2 3" with as many vt as v lines: the vt are not face UVs.
+  TriangleMesh<double> m;
+  for (int i = 0; i < 3; ++i) {
+    m.addPoint(i, 0, 0);
+    m.addTexCoord(0.1 * i, 0.2);
+  }
+  m.addTriangle(0, 1, 2);
+  TriangleMesh<double> out;
+  applyFaceMask(m, std::vector<uint8_t>{1}, out, /*perVertexAttrs=*/false);
+  EXPECT_EQ(out.texCoordCount(), 0);
+  EXPECT_TRUE(out.texCoordTriangles().empty());
+  applyFaceMask(m, std::vector<uint8_t>{1}, out);  // PLY texture_u/v
+  EXPECT_EQ(out.texCoordCount(), 3);
+  EXPECT_EQ(out.texCoordTriangles().size(), 1u);
 }
 
 TEST(TrimCrop, CopyObjCollapsesSeveralMtllib) {
