@@ -405,5 +405,228 @@ resolveTrimRange(int32_t            srcFrameCount,
   return true;
 }
 
+//============================================================================
+// Crop box: "xmin,ymin,zmin,xmax,ymax,zmax", inclusive bounds.
+
+struct CropBox {
+  double min[3] = {0, 0, 0};
+  double max[3] = {0, 0, 0};
+};
+
+inline bool
+parseCropBox(const std::string& input, CropBox& box, std::string& err) {
+  std::vector<double> v;
+  size_t              prev = 0;
+  for (;;) {
+    const size_t      pos = input.find(',', prev);
+    const std::string tok = trimSpaces(input.substr(prev, pos - prev));
+    if (tok.empty()) {
+      err = "invalid --crop-bbox '" + input
+            + "' (expected xmin,ymin,zmin,xmax,ymax,zmax)";
+      return false;
+    }
+    char*  endp = nullptr;
+    errno       = 0;
+    double d    = std::strtod(tok.c_str(), &endp);
+    if (endp == tok.c_str() || *endp != '\0' || errno == ERANGE
+        || !std::isfinite(d)) {
+      err = "invalid number '" + tok + "' in --crop-bbox";
+      return false;
+    }
+    v.push_back(d);
+    if (pos == std::string::npos) break;
+    prev = pos + 1;
+  }
+  if (v.size() != 6) {
+    err = "--crop-bbox needs 6 values (xmin,ymin,zmin,xmax,ymax,zmax), got "
+          + std::to_string(v.size());
+    return false;
+  }
+  static const char* axis = "xyz";
+  for (int k = 0; k < 3; ++k) {
+    box.min[k] = v[k];
+    box.max[k] = v[k + 3];
+    if (box.min[k] > box.max[k]) {
+      err = std::string("--crop-bbox: ") + axis[k] + "min > " + axis[k]
+            + "max";
+      return false;
+    }
+  }
+  return true;
+}
+
+template<typename T>
+inline bool
+insideBox(const Vec3<T>& p, const CropBox& b) {
+  for (int k = 0; k < 3; ++k) {
+    const double c = static_cast<double>(p[k]);
+    if (!(c >= b.min[k] && c <= b.max[k])) return false;
+  }
+  return true;
+}
+
+// A triangle is kept when its three vertices are inside the box (the rule
+// used by Open3D TriangleMesh::crop and PCL CropBox). Triangles that cross
+// the box boundary are dropped whole.
+template<typename T>
+std::vector<uint8_t>
+cropFaceMask(const TriangleMesh<T>& mesh, const CropBox& box) {
+  const int32_t        pc = mesh.pointCount();
+  std::vector<uint8_t> inside(pc, 0);
+  for (int32_t i = 0; i < pc; ++i) inside[i] = insideBox(mesh.point(i), box);
+  const auto&          tris = mesh.triangles();
+  std::vector<uint8_t> keep(tris.size(), 0);
+  for (size_t f = 0; f < tris.size(); ++f)
+    keep[f] = inside[tris[f][0]] && inside[tris[f][1]] && inside[tris[f][2]];
+  return keep;
+}
+
+inline int64_t
+countKept(const std::vector<uint8_t>& keep) {
+  int64_t n = 0;
+  for (uint8_t k : keep) n += k ? 1 : 0;
+  return n;
+}
+
+template<typename T>
+bool
+sameConnectivity(const TriangleMesh<T>& a, const TriangleMesh<T>& b) {
+  return a.triangles() == b.triangles();
+}
+
+// Checks every index is in range and per-face arrays are consistent.
+template<typename T>
+bool
+validateMesh(const TriangleMesh<T>& m, std::string& err) {
+  const int32_t f  = m.triangleCount();
+  auto          ck = [&](const std::vector<Vec3<int>>& idx,
+                int32_t                       count,
+                const char*                   what) {
+    if (idx.empty()) return true;
+    if (static_cast<int32_t>(idx.size()) != f) {
+      err = std::string(what) + " index count (" + std::to_string(idx.size())
+            + ") differs from face count (" + std::to_string(f) + ")";
+      return false;
+    }
+    for (size_t t = 0; t < idx.size(); ++t)
+      for (int k = 0; k < 3; ++k)
+        if (idx[t][k] < 0 || idx[t][k] >= count) {
+          err = std::string(what) + " index " + std::to_string(idx[t][k])
+                + " out of range in face " + std::to_string(t);
+          return false;
+        }
+    return true;
+  };
+  if (m.pointCount() == 0 || f == 0) {
+    err = "mesh has no vertices or no faces";
+    return false;
+  }
+  return ck(m.triangles(), m.pointCount(), "position")
+         && ck(m.texCoordTriangles(), m.texCoordCount(), "texcoord")
+         && ck(m.normalTriangles(), m.normalCount(), "normal");
+}
+
+// Copies the faces flagged in `keep` into `dst` and drops every vertex, UV
+// and normal no kept face references. Per-vertex UVs (PLY texture_u/v) are
+// turned into indexed UVs so both the OBJ and the PLY writers emit them.
+// perVertexAttrs=false (OBJ input) never treats UVs or normals without face
+// indices as per-vertex: an OBJ "f a b c" face has no UV even when the
+// file happens to hold as many vt as v lines.
+template<typename T>
+void
+applyFaceMask(const TriangleMesh<T>&      src,
+              const std::vector<uint8_t>& keep,
+              TriangleMesh<T>&            dst,
+              bool                        perVertexAttrs = true) {
+  dst.clear();
+  const int32_t pc         = src.pointCount();
+  const int32_t fc         = src.triangleCount();
+  const bool    idxUV      = !src.texCoordTriangles().empty();
+  const bool    vtxUV =
+    perVertexAttrs && !idxUV && pc > 0 && src.texCoordCount() == pc;
+  const bool    idxN       = !src.normalTriangles().empty();
+  const bool    vtxN =
+    perVertexAttrs && !idxN && pc > 0 && src.normalCount() == pc;
+  const bool    vtxC       = pc > 0 && src.colourCount() == pc;
+  const bool    vtxD       = pc > 0 && src.displacementCount() == pc;
+  const bool    faceMat    = static_cast<int32_t>(src.materialIdxs().size()) == fc;
+  const bool    faceIdsOk  = static_cast<int32_t>(src.faceIds().size()) == fc;
+  std::vector<int32_t> vmap(pc, -1);
+  std::vector<int32_t> uvmap(idxUV ? src.texCoordCount() : 0, -1);
+  std::vector<int32_t> nmap(idxN ? src.normalCount() : 0, -1);
+  for (int32_t f = 0; f < fc; ++f) {
+    if (!keep[f]) continue;
+    const auto tri = src.triangle(f);
+    Vec3<int>  nt;
+    for (int k = 0; k < 3; ++k) {
+      const int32_t v = tri[k];
+      if (vmap[v] < 0) {
+        vmap[v] = dst.pointCount();
+        dst.addPoint(src.point(v));
+        if (vtxC) dst.addColour(src.colour(v));
+        if (vtxD) dst.addDisplacement(src.displacement(v));
+        if (vtxUV) dst.addTexCoord(src.texCoord(v));
+        if (vtxN) dst.addNormal(src.normal(v));
+      }
+      nt[k] = vmap[v];
+    }
+    dst.addTriangle(nt);
+    if (vtxUV) dst.addTexCoordTriangle(nt);
+    if (idxUV) {
+      const auto t = src.texCoordTriangle(f);
+      Vec3<int>  nu;
+      for (int k = 0; k < 3; ++k) {
+        if (uvmap[t[k]] < 0) {
+          uvmap[t[k]] = dst.texCoordCount();
+          dst.addTexCoord(src.texCoord(t[k]));
+        }
+        nu[k] = uvmap[t[k]];
+      }
+      dst.addTexCoordTriangle(nu);
+    }
+    if (idxN) {
+      const auto t = src.normalTriangle(f);
+      Vec3<int>  nn;
+      for (int k = 0; k < 3; ++k) {
+        if (nmap[t[k]] < 0) {
+          nmap[t[k]] = dst.normalCount();
+          dst.addNormal(src.normal(t[k]));
+        }
+        nn[k] = nmap[t[k]];
+      }
+      dst.addNormalTriangle(nn);
+    }
+    if (faceMat) dst.addMaterialIdx(src.materialIdxs()[f]);
+    if (faceIdsOk) dst.addFaceId(src.faceIds()[f]);
+  }
+  dst.setMaterialLibrary(src.materialLibrary());
+  dst.setMaterialNames(src.materialNames());
+  dst.setTextureMapUrls(src.textureMapUrls());
+}
+
+//============================================================================
+// Union bounding box (TriangleMesh::boundingBox() initialises max with
+// numeric_limits<T>::min(), which is wrong for negative coordinates).
+
+struct UnionBox {
+  double min[3] = {std::numeric_limits<double>::max(),
+                   std::numeric_limits<double>::max(),
+                   std::numeric_limits<double>::max()};
+  double max[3] = {std::numeric_limits<double>::lowest(),
+                   std::numeric_limits<double>::lowest(),
+                   std::numeric_limits<double>::lowest()};
+
+  template<typename T>
+  void add(const TriangleMesh<T>& m) {
+    for (const auto& p : m.points()) {
+      for (int k = 0; k < 3; ++k) {
+        const double c = static_cast<double>(p[k]);
+        if (c < min[k]) min[k] = c;
+        if (c > max[k]) max[k] = c;
+      }
+    }
+  }
+};
+
 }  // namespace trimcrop
 }  // namespace vmesh

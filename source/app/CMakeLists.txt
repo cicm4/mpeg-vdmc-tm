@@ -223,6 +223,16 @@ if( BUILD_UNIT_TEST_APPS )
                                ${CMAKE_SOURCE_DIR}/dependencies/tinyply/source )
   include(GoogleTest)
   gtest_discover_tests( unitTests )
+
+  # Trim/crop helper tests. Separate from unitTests, which does not build
+  # against the current library API; build with --target trimCropTests.
+  create_executable( NAME      trimCropTests
+                     SOURCES   unitTests/trimCrop.cpp
+                     LIBRARIES gtest_main vmeshCommon
+                     INCLUDES  ${CMAKE_SOURCE_DIR}/source/lib/vmeshCommon
+                               ${CMAKE_SOURCE_DIR}/dependencies/tinyply/source )
+  set_target_properties( trimCropTests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON )
+  gtest_discover_tests( trimCropTests )
 endif()
 
 
