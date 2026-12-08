@@ -319,6 +319,120 @@ TEST(TrimCrop, CopyObjRewriting) {
   std::remove(dst.c_str());
 }
 
+TEST(TrimCrop, WriteMtl) {
+  const std::string src = tmpPath("src.mtl");
+  const std::string dst = tmpPath("dst.mtl");
+  std::string       err;
+  writeText(src, "newmtl a\nKd 1 1 1\nmap_Kd a.png\nmap_Bump n.png\n\n"
+                 "  newmtl\tb\nNs 5\n");
+  EXPECT_EQ(firstMaterialName(src), "a");
+  bool dropped = false;
+  ASSERT_TRUE(writeMtl(src, dst, "a", "out.png", err, &dropped)) << err;
+  EXPECT_EQ(readText(dst),
+            "newmtl a\nKd 1 1 1\nmap_Kd out.png\n\n  newmtl\tb\nNs 5\n");
+  EXPECT_TRUE(dropped);  // map_Bump pointed next to the source
+  // Other materials lose their (now dangling) maps; 'b' gets the texture.
+  ASSERT_TRUE(writeMtl(src, dst, "b", "out.png", err)) << err;
+  EXPECT_EQ(readText(dst),
+            "newmtl a\nKd 1 1 1\n\n  newmtl\tb\nNs 5\nmap_Kd out.png\n");
+  ASSERT_TRUE(writeMtl(src, dst, "zzz", "out.png", err));
+  EXPECT_EQ(readText(dst),
+            "newmtl a\nKd 1 1 1\n\n  newmtl\tb\nNs 5\n"
+            "\nnewmtl zzz\nmap_Kd out.png\n");
+  ASSERT_TRUE(writeMtl("", dst, "material0000", "t.png", err));
+  EXPECT_NE(readText(dst).find("map_Kd t.png\n"), std::string::npos);
+  std::remove(src.c_str());
+  std::remove(dst.c_str());
+}
+
+TEST(TrimCrop, PlyHeaderAndTextureComment) {
+  const std::string src = tmpPath("src.ply");
+  const std::string dst = tmpPath("dst.ply");
+  std::string       err;
+  const std::string header =
+    "ply\nformat binary_little_endian 1.0\ncomment TextureFile old.png\n"
+    "element vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+    "element face 1\nproperty list uchar int vertex_indices\n"
+    "property list uchar float texcoord\nend_header\n";
+  const std::string bin("\x01\x02\n\x00\xff", 5);
+  writeText(src, header + bin);
+
+  PlyInfo info;
+  ASSERT_TRUE(scanPlyHeader(src, info, err)) << err;
+  EXPECT_EQ(info.vertexCount, 3);
+  EXPECT_EQ(info.faceCount, 1);
+  EXPECT_TRUE(info.hasVertexIndices);
+  EXPECT_EQ(info.texcoordType, "float");
+  EXPECT_EQ(info.textureFile, "old.png");
+  EXPECT_TRUE(plyUnsupported(info).empty());
+
+  ASSERT_TRUE(copyPlyRewritingTexture(src, dst, "new.png", false, err));
+  std::string expect = header;
+  expect.replace(expect.find("old.png"), 7, "new.png");
+  EXPECT_EQ(readText(dst), expect + bin);
+
+  ASSERT_TRUE(copyPlyRewritingTexture(src, dst, "", true, err));
+  std::string dropped = header;
+  dropped.erase(dropped.find("comment TextureFile"),
+                std::string("comment TextureFile old.png\n").size());
+  EXPECT_EQ(readText(dst), dropped + bin);
+
+  // No TextureFile comment: inserted after the format line.
+  writeText(src, dropped + bin);
+  ASSERT_TRUE(copyPlyRewritingTexture(src, dst, "t.png", false, err));
+  EXPECT_EQ(readText(dst), header.substr(0, header.find("comment"))
+                             + "comment TextureFile t.png\n"
+                             + header.substr(header.find("element vertex"))
+                             + bin);
+
+  writeText(src, "ply\nformat ascii 1.0\nelement vertex 0\nend_header\n");
+  ASSERT_TRUE(scanPlyHeader(src, info, err));
+  EXPECT_FALSE(plyUnsupported(info).empty());
+  writeText(src, "not a ply\n");
+  EXPECT_FALSE(scanPlyHeader(src, info, err));
+  std::remove(src.c_str());
+  std::remove(dst.c_str());
+}
+
+TEST(TrimCrop, PlyFaceListLengths) {
+  const std::string path = tmpPath("lists.ply");
+  std::string       err;
+  auto              head = [](int faces) {
+    return "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+           "property float x\nproperty float y\nproperty float z\n"
+           "element face "
+           + std::to_string(faces)
+           + "\nproperty list uchar int vertex_indices\nend_header\n";
+  };
+  std::string verts(4 * 12, '\0');
+  auto        face = [](std::initializer_list<int> idx) {
+    std::string f(1, static_cast<char>(idx.size()));
+    for (int i : idx) f.append(reinterpret_cast<const char*>(&i), 4);
+    return f;
+  };
+  PlyInfo info;
+  writeText(path, head(2) + verts + face({0, 1, 2}) + face({1, 3, 2}));
+  ASSERT_TRUE(scanPlyHeader(path, info, err)) << err;
+  EXPECT_TRUE(checkPlyFaceLists(path, info, err)) << err;
+  // A 2-index face followed by a 4-index face fills 6 slots: rejected.
+  writeText(path, head(2) + verts + face({0, 1}) + face({0, 1, 2, 3}));
+  ASSERT_TRUE(scanPlyHeader(path, info, err));
+  EXPECT_FALSE(checkPlyFaceLists(path, info, err));
+  // Truncated body.
+  writeText(path, head(2) + verts + face({0, 1, 2}));
+  ASSERT_TRUE(scanPlyHeader(path, info, err));
+  EXPECT_FALSE(checkPlyFaceLists(path, info, err));
+  // ASCII.
+  writeText(path,
+            "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n"
+            "property float y\nproperty float z\nelement face 1\n"
+            "property list uchar int vertex_indices\nend_header\n"
+            "0 0 0\n1 0 0\n0 1 0\n4 0 1 2 0\n");
+  ASSERT_TRUE(scanPlyHeader(path, info, err));
+  EXPECT_FALSE(checkPlyFaceLists(path, info, err));
+  std::remove(path.c_str());
+}
+
 TEST(TrimCrop, ScanObjMatchesLoaderTokenizing) {
   const std::string path = tmpPath("indent.obj");
   ObjInfo           info;

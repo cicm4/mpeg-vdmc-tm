@@ -1000,5 +1000,317 @@ writeMtl(const std::string& srcMtl,
   return true;
 }
 
+//============================================================================
+// PLY header helpers.
+
+struct PlyProperty {
+  std::string name;
+  bool        isList = false;
+  int         countSize = 0;  // bytes of the list count (lists only)
+  int         size      = 0;  // bytes of the scalar / list item
+};
+
+struct PlyElement {
+  std::string              name;
+  int64_t                  count = 0;
+  std::vector<PlyProperty> props;
+};
+
+struct PlyInfo {
+  std::string             format;
+  int64_t                 vertexCount      = -1;
+  int64_t                 faceCount        = -1;
+  bool                    hasVertexIndices = false;
+  std::string             texcoordType;  // item type of face texcoord list
+  bool                    hasTextureFile   = false;
+  std::string             textureFile;
+  std::vector<PlyElement> elements;
+  int64_t                 bodyOffset = 0;
+};
+
+// Byte size of a PLY scalar type, 0 if unknown.
+inline int
+plyTypeSize(const std::string& t) {
+  if (t == "char" || t == "uchar" || t == "int8" || t == "uint8") return 1;
+  if (t == "short" || t == "ushort" || t == "int16" || t == "uint16") return 2;
+  if (t == "int" || t == "uint" || t == "int32" || t == "uint32"
+      || t == "float" || t == "float32")
+    return 4;
+  if (t == "double" || t == "float64") return 8;
+  return 0;
+}
+
+// Reads header lines (up to and including end_header). Fails if the file is
+// not a PLY or has no end_header.
+inline bool
+readPlyHeader(const std::string&        data,
+              std::vector<std::string>& lines,
+              size_t&                   bodyOffset,
+              std::string&              err) {
+  lines.clear();
+  size_t pos = 0;
+  while (pos < data.size()) {
+    size_t eol = data.find('\n', pos);
+    if (eol == std::string::npos) break;
+    std::string line = data.substr(pos, eol - pos);
+    pos              = eol + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines.push_back(line);
+    if (lines.size() == 1 && line != "ply") {
+      err = "not a PLY file";
+      return false;
+    }
+    if (line == "end_header") {
+      bodyOffset = pos;
+      return true;
+    }
+  }
+  err = "PLY header has no end_header";
+  return false;
+}
+
+// Parses the header only (the body is not read).
+inline bool
+scanPlyHeader(const std::string& path, PlyInfo& info, std::string& err) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    err = "cannot read " + path;
+    return false;
+  }
+  info = PlyInfo();
+  std::string line;
+  bool        first = true, ended = false;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (first && line != "ply") {
+      err = path + ": not a PLY file";
+      return false;
+    }
+    first          = false;
+    const auto tok = splitWs(line);
+    if (line == "end_header") {
+      ended = true;
+      break;
+    }
+    if (tok.empty()) continue;
+    if (tok[0] == "format" && tok.size() > 1) info.format = tok[1];
+    if (tok[0] == "comment" && tok.size() >= 2 && tok[1] == "TextureFile") {
+      info.hasTextureFile = true;
+      info.textureFile =
+        trimSpaces(line.substr(line.find("TextureFile") + 11));
+    }
+    if (tok[0] == "element" && tok.size() == 3) {
+      PlyElement e;
+      e.name = tok[1];
+      if (!parseDigits(tok[2], e.count)) {
+        err = path + ": bad element count";
+        return false;
+      }
+      if (e.name == "vertex") info.vertexCount = e.count;
+      if (e.name == "face") info.faceCount = e.count;
+      info.elements.push_back(e);
+    }
+    if (tok[0] == "property" && !info.elements.empty()) {
+      PlyProperty pr;
+      if (tok.size() == 5 && tok[1] == "list") {
+        pr.isList    = true;
+        pr.countSize = plyTypeSize(tok[2]);
+        pr.size      = plyTypeSize(tok[3]);
+        pr.name      = tok[4];
+      } else if (tok.size() == 3) {
+        pr.size = plyTypeSize(tok[1]);
+        pr.name = tok[2];
+      }
+      if (pr.size == 0 || (pr.isList && pr.countSize == 0)) {
+        err = path + ": unsupported PLY property '" + line + "'";
+        return false;
+      }
+      auto& e = info.elements.back();
+      if (e.name == "face" && pr.isList) {
+        if (pr.name == "vertex_indices") info.hasVertexIndices = true;
+        if (pr.name == "texcoord") info.texcoordType = tok[3];
+      }
+      e.props.push_back(pr);
+    }
+  }
+  if (!ended) {
+    err = path + ": PLY header has no end_header";
+    return false;
+  }
+  info.bodyOffset = static_cast<int64_t>(in.tellg());
+  return true;
+}
+
+// Reads the PLY body and checks that every face has exactly 3 vertex
+// indices and 6 texcoord values (the repo loader assumes it and would
+// silently mis-read other lists) and that the file is not truncated.
+inline bool
+checkPlyFaceLists(const std::string& path,
+                  const PlyInfo&     info,
+                  std::string&       err) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    err = "cannot read " + path;
+    return false;
+  }
+  in.seekg(info.bodyOffset);
+  const bool ascii = info.format == "ascii";
+  const bool big   = info.format == "binary_big_endian";
+  if (!ascii && !big && info.format != "binary_little_endian") {
+    err = path + ": unknown PLY format '" + info.format + "'";
+    return false;
+  }
+  auto readCount = [&](int size, int64_t& v) -> bool {
+    if (ascii) {
+      double d = 0;
+      if (!(in >> d) || !(d >= 0) || d > 9e18) return false;
+      v = static_cast<int64_t>(d);
+      return true;
+    }
+    unsigned char b[8] = {0};
+    if (!in.read(reinterpret_cast<char*>(b), size)) return false;
+    uint64_t u = 0;
+    for (int i = 0; i < size; ++i)
+      u |= static_cast<uint64_t>(b[big ? size - 1 - i : i]) << (8 * i);
+    if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+      return false;
+    v = static_cast<int64_t>(u);
+    return true;
+  };
+  auto skip = [&](int64_t n, int size) -> bool {
+    if (ascii) {
+      std::string t;
+      for (int64_t i = 0; i < n; ++i)
+        if (!(in >> t)) return false;
+      return true;
+    }
+    if (n < 0 || mulOverflows(n, size)) return false;
+    in.seekg(n * size, std::ios::cur);
+    return static_cast<bool>(in);
+  };
+  for (const auto& e : info.elements) {
+    bool hasList = false;
+    int  stride  = 0;
+    for (const auto& pr : e.props) {
+      hasList = hasList || pr.isList;
+      stride += pr.size;
+    }
+    if (!ascii && !hasList) {
+      if (!skip(e.count, stride)) {
+        err = path + ": truncated PLY body";
+        return false;
+      }
+      continue;
+    }
+    for (int64_t i = 0; i < e.count; ++i) {
+      for (const auto& pr : e.props) {
+        int64_t n = 1;
+        if (pr.isList && !readCount(pr.countSize, n)) {
+          err = path + ": truncated PLY body";
+          return false;
+        }
+        if (e.name == "face" && pr.isList) {
+          const int64_t want = pr.name == "vertex_indices" ? 3
+                               : pr.name == "texcoord"     ? 6
+                                                           : n;
+          if (n != want) {
+            err = path + ": face " + std::to_string(i) + " has " + std::to_string(n)
+                  + " values in '" + pr.name + "' (expected "
+                  + std::to_string(want) + "; only triangles are supported)";
+            return false;
+          }
+        }
+        if (!skip(n, pr.size)) {
+          err = path + ": truncated PLY body";
+          return false;
+        }
+      }
+    }
+  }
+  if (!ascii) {
+    // seekg past the end does not fail, so compare with the file size.
+    const std::streamoff pos = in.tellg();
+    in.seekg(0, std::ios::end);
+    if (pos < 0 || pos > static_cast<std::streamoff>(in.tellg())) {
+      err = path + ": truncated PLY body";
+      return false;
+    }
+  }
+  return true;
+}
+
+// Problems the repo's PLY loader would not report. Empty string if fine.
+inline std::string
+plyUnsupported(const PlyInfo& info) {
+  if (info.vertexCount <= 0) return "no vertices";
+  if (info.faceCount <= 0) return "no faces";
+  if (!info.hasVertexIndices)
+    return "no 'vertex_indices' face list (the loader needs that name)";
+  if (!info.texcoordType.empty() && info.texcoordType != "float"
+      && info.texcoordType != "float32" && info.texcoordType != "double"
+      && info.texcoordType != "float64")
+    return "face texcoord type '" + info.texcoordType
+           + "' (only float or double are supported)";
+  return std::string();
+}
+
+// Copies a PLY byte for byte, editing only the "comment TextureFile" header
+// line: empty `texture` with dropTexture removes it; non-empty `texture`
+// rewrites it, or inserts it after the format line.
+inline bool
+copyPlyRewritingTexture(const std::string& src,
+                        const std::string& dst,
+                        const std::string& texture,
+                        bool               dropTexture,
+                        std::string&       err) {
+  std::string data;
+  if (!readFile(src, data, err)) return false;
+  std::vector<std::string> lines;
+  size_t                   body = 0;
+  if (!readPlyHeader(data, lines, body, err)) {
+    err = src + ": " + err;
+    return false;
+  }
+  // Keep the original line terminator style of the header.
+  const bool        crlf = data.find("\r\n") < body;
+  const std::string nl   = crlf ? "\r\n" : "\n";
+  std::string       header;
+  bool              written = false;
+  for (const auto& line : lines) {
+    const auto tok        = splitWs(line);
+    const bool isTexLine  = tok.size() >= 2 && tok[0] == "comment"
+                           && tok[1] == "TextureFile";
+    if (isTexLine) {
+      if (!dropTexture && !texture.empty() && !written) {
+        header += "comment TextureFile " + texture + nl;
+        written = true;
+      } else if (!dropTexture && texture.empty()) {
+        header += line + nl;
+      }
+      continue;
+    }
+    header += line + nl;
+    if (!tok.empty() && tok[0] == "format" && !dropTexture
+        && !texture.empty() && !written) {
+      // Insert right after the format line; a later TextureFile line (if
+      // any) is then dropped as a duplicate.
+      header += "comment TextureFile " + texture + nl;
+      written = true;
+    }
+  }
+  std::ofstream o(dst, std::ios::binary);
+  if (!o) {
+    err = "cannot write " + dst;
+    return false;
+  }
+  o << header;
+  o.write(data.data() + body, static_cast<std::streamsize>(data.size() - body));
+  if (!o) {
+    err = "error while writing " + dst;
+    return false;
+  }
+  return true;
+}
+
 }  // namespace trimcrop
 }  // namespace vmesh
