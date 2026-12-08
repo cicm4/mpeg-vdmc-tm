@@ -364,6 +364,9 @@ encoded sequence (intra). Build it with
   vertex colours, `v//vn` faces, polygons or CRLF line endings, so these are
   rejected when cropping.
 
+A Rust wrapper with ffmpeg-style flags is in `tools/vdmc-cli`
+(`vdmc trim|crop|probe|encode|decode|metrics`); see its README.
+
 ## Runtime configuration and configuration files
 
 To generate the configuration files (conmon test conditions) according to your system paths, the following action must be made: 
